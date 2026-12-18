@@ -1,0 +1,2023 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:02:05 +0700
+Subject: [PATCH 5/6] mistral5(hip): add Kusuriya EXL3-MUL24 + Int8W32 support
+ and batched gfx1201 WMMA prefill
+
+---
+ zig/kernels/hip/mistral5/build_kernels.sh |   1 +
+ zig/kernels/hip/mistral5/exl3_kernels.hip |   4 +
+ zig/kernels/hip/mistral5/exl3_mul24.hip   | 464 +++++++++++++++++++
+ zig/kernels/hip/mistral5/gemm_moe.hip     |  57 +++
+ zig/kernels/hip/mistral5/ops.hip          |  46 ++
+ zig/src/families/mistral5/hip_engine.zig  |  42 +-
+ zig/src/families/mistral5/hip_loader.zig  | 120 +++--
+ zig/src/families/mistral5/hip_mtp.zig     |  10 +-
+ zig/src/families/mistral5/hip_ops.zig     | 102 ++++-
+ zig/src/families/mistral5/hip_prefill.zig | 533 ++++++++++++++++++++++
+ zig/src/families/mistral5/hip_server.zig  |  33 +-
+ zig/src/families/mistral5/hip_steps.zig   |  18 +-
+ zig/src/families/mistral5/hip_types.zig   |  76 +--
+ zig/src/families/mistral5/mistral5.zig    |   1 +
+ zig/src/families/mistral5/weights.zig     |   8 +-
+ 15 files changed, 1398 insertions(+), 117 deletions(-)
+ create mode 100644 zig/kernels/hip/mistral5/exl3_mul24.hip
+ create mode 100644 zig/src/families/mistral5/hip_prefill.zig
+
+diff --git a/zig/kernels/hip/mistral5/build_kernels.sh b/zig/kernels/hip/mistral5/build_kernels.sh
+index 1187e9a6..50a3258e 100755
+--- a/zig/kernels/hip/mistral5/build_kernels.sh
++++ b/zig/kernels/hip/mistral5/build_kernels.sh
+@@ -19,3 +19,4 @@ build_one gemm_moe.hip mistral5_gemm_moe.hsaco
+ build_one gdp.hip mistral5_gdp.hsaco
+ build_one mqa.hip mistral5_mqa.hsaco
+ build_one exl3_kernels.hip mistral5_exl3.hsaco
++build_one exl3_mul24.hip mistral5_exl3_mul24.hsaco
+diff --git a/zig/kernels/hip/mistral5/exl3_kernels.hip b/zig/kernels/hip/mistral5/exl3_kernels.hip
+index f96fb7dc..e12b311f 100644
+--- a/zig/kernels/hip/mistral5/exl3_kernels.hip
++++ b/zig/kernels/hip/mistral5/exl3_kernels.hip
+@@ -340,6 +340,7 @@ __global__ void __launch_bounds__(256) tf_ml5_exl3_dense_dot2(
+         ML5_DD_CASE(9)
+         ML5_DD_CASE(10)
+         ML5_DD_CASE(12)
++        ML5_DD_CASE(14)
+         ML5_DD_CASE(16)
+         default: break;
+     }
+@@ -371,6 +372,7 @@ __global__ void __launch_bounds__(256) tf_ml5_exl3_dense_i8_wmma(
+             ML5_I8_CASE(9)
+             ML5_I8_CASE(10)
+             ML5_I8_CASE(12)
++            ML5_I8_CASE(14)
+             ML5_I8_CASE(16)
+             default: break;
+         }
+@@ -448,6 +450,7 @@ __global__ void __launch_bounds__(256) tf_ml5_exl3_moe_w1_relu2(
+             ML5_W1_CASE(9)
+             ML5_W1_CASE(10)
+             ML5_W1_CASE(12)
++            ML5_W1_CASE(14)
+             ML5_W1_CASE(16)
+             default: break;
+         }
+@@ -498,6 +501,7 @@ __global__ void __launch_bounds__(256) tf_ml5_exl3_moe_w2_accum(
+                 ML5_W2_CASE(9)
+                 ML5_W2_CASE(10)
+                 ML5_W2_CASE(12)
++                ML5_W2_CASE(14)
+                 ML5_W2_CASE(16)
+                 default: break;
+             }
+diff --git a/zig/kernels/hip/mistral5/exl3_mul24.hip b/zig/kernels/hip/mistral5/exl3_mul24.hip
+new file mode 100644
+index 00000000..3e0ac22a
+--- /dev/null
++++ b/zig/kernels/hip/mistral5/exl3_mul24.hip
+@@ -0,0 +1,464 @@
++// SPDX-License-Identifier: Apache-2.0 | Mistral 5 EXL3 MUL24 (Kusuriya INT8) HIP kernels: dense dot2/WMMA, MoE W1/W2.
++#include "exl3_common.hpp"
++
++namespace {
++
++constexpr float kMul24Scale = 4.0f * 887.0f / 131072.0f;
++constexpr float kMul24Bias = -128.0f * kMul24Scale;
++
++__device__ __forceinline__ int linear_block() {
++    return static_cast<int>(blockIdx.x) + static_cast<int>(gridDim.x) *
++           (static_cast<int>(blockIdx.y) + static_cast<int>(gridDim.y) * static_cast<int>(blockIdx.z));
++}
++
++__device__ __forceinline__ int grid_blocks() {
++    return static_cast<int>(gridDim.x) * static_cast<int>(gridDim.y) * static_cast<int>(gridDim.z);
++}
++
++template <int K2>
++struct Mul24Win {
++    static constexpr int TW = 4 * K2;
++    static constexpr int RING = 128 * K2;
++    static constexpr int D = (K2 + 1) / 2;
++    int hi[4], lo[4], sh[4];
++    __device__ __forceinline__ explicit Mul24Win(int lane) {
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            const int p = 8 * lane + 2 * q;
++            int s = (((p + 1) * K2) >> 1) - 16;
++            if (s < 0) s += RING;
++            const int h = s >> 5;
++            const int o = s & 31;
++            hi[q] = h;
++            lo[q] = o ? (h + 1 == TW ? 0 : h + 1) : h;
++            sh[q] = (32 - o) & 31;
++        }
++    }
++};
++
++template <int D>
++__device__ __forceinline__ uint32_t mul24_pair_h2(uint32_t u) {
++    const uint32_t s0 = u >> 16;
++    const uint32_t s1 = __builtin_amdgcn_ubfe(u, 16 - D, 16);
++    const int q0 = (static_cast<int>(__builtin_amdgcn_sad_u8(__umul24(s0, 0x00DCD12Du), 0u, 0u)) - 509) >> 2;
++    const int q1 = (static_cast<int>(__builtin_amdgcn_sad_u8(__umul24(s1, 0x00DCD12Du), 0u, 0u)) - 509) >> 2;
++    const __half2 h = __float22half2_rn(make_float2(static_cast<float>(q0), static_cast<float>(q1)));
++    return __builtin_bit_cast(uint32_t, h);
++}
++
++template <int D>
++__device__ __forceinline__ uint32_t mul24_pair_u8(uint32_t u) {
++    const uint32_t s0 = u >> 16;
++    const uint32_t s1 = __builtin_amdgcn_ubfe(u, 16 - D, 16);
++    const uint32_t q0 = __builtin_amdgcn_sad_u8(__umul24(s0, 0x00DCD12Du), 0u, 3u) >> 2;
++    const uint32_t q1 = __builtin_amdgcn_sad_u8(__umul24(s1, 0x00DCD12Du), 0u, 3u) >> 2;
++    return q0 | (q1 << 8);
++}
++
++template <int K2>
++__device__ __forceinline__ void mul24_dot2_8tiles(const uint32_t* st, const Mul24Win<K2>& win,
++                                                  const uint32_t (&xarr)[4], float (&s)[8]) {
++    constexpr int TW = 4 * K2;
++    constexpr int D = Mul24Win<K2>::D;
++#pragma unroll
++    for (int t = 0; t < 8; ++t) {
++        const uint32_t* tw = st + t * TW;
++        float a = s[t];
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            const uint32_t u = __builtin_amdgcn_alignbit(tw[win.hi[q]], tw[win.lo[q]], win.sh[q]);
++            a = dot2(mul24_pair_h2<D>(u), xarr[q], a);
++        }
++        s[t] = a;
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ void dense_dot2_mul24_k2(const __half* xh, const uint32_t* T, long long stride_k,
++                                                    long long stride_nb, const __half* svh, void* y, int y_dtype,
++                                                    int rows, int N, int K, int gwave, int total_waves, int lane,
++                                                    uint32_t* st, float* red) {
++    const int nb_count = N >> 7;
++    const int nkt = K >> 4;
++    const int total = rows * nb_count;
++    const Mul24Win<K2> win(lane);
++    const int h = lane >> 4;
++    for (int item = gwave; item < total; item += total_waves) {
++        const int row = item / nb_count;
++        const int nb = item - row * nb_count;
++        const uint32_t* Tb = T + static_cast<long long>(nb) * stride_nb;
++        const __half* xrow = xh + static_cast<size_t>(row) * K;
++        float s[8];
++#pragma unroll
++        for (int t = 0; t < 8; ++t) s[t] = 0.0f;
++        for (int kt = 0; kt < nkt; ++kt) {
++            stage8<K2>(st, Tb, stride_k, kt, lane);
++            lds_fence();
++            const uint4 xv = *reinterpret_cast<const uint4*>(xrow + kt * 16 + 8 * h);
++            const uint32_t xarr[4] = {xv.x, xv.y, xv.z, xv.w};
++            mul24_dot2_8tiles<K2>(st, win, xarr, s);
++            __builtin_amdgcn_wave_barrier();
++        }
++#pragma unroll
++        for (int t = 0; t < 8; ++t) {
++            const float tot = s[t] + partner(s[t]);
++            if (lane < 16) red[t * 16 + lane] = tot;
++        }
++        lds_fence();
++        const int c4 = 4 * lane;
++        float v[4] = {red[c4], red[c4 + 1], red[c4 + 2], red[c4 + 3]};
++        fwht128(v, lane);
++        const int col = nb * 128 + c4;
++        const float sc = kMul24Scale * kHadScale;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = v[j] * sc * (svh != nullptr ? __half2float(svh[col + j]) : 1.0f);
++        store_out4(y, y_dtype, static_cast<long long>(row) * N + col, v);
++        __builtin_amdgcn_wave_barrier();
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ void w1_mul24_k2(const __half* x_rot, const uint32_t* T, const __half* svh,
++                                            int32_t e, int32_t p, int32_t nb, int32_t N_inter, int32_t K_latent,
++                                            float clamp_scale, float inv_clamp_scale, uint16_t* inter,
++                                            int lane, uint32_t* st, float* red) {
++    constexpr int TW = 4 * K2;
++    const int NTILES = N_inter >> 4;
++    const int nkt = K_latent >> 4;
++    const long long stride_k = static_cast<long long>(NTILES) * TW;
++    const uint32_t* Tb = T + static_cast<long long>(nb * 8) * TW;
++    const __half* xrow = x_rot + static_cast<size_t>(p) * K_latent;
++    const Mul24Win<K2> win(lane);
++    const int h = lane >> 4;
++    float s[8];
++#pragma unroll
++    for (int t = 0; t < 8; ++t) s[t] = 0.0f;
++    for (int kt = 0; kt < nkt; ++kt) {
++        stage8<K2>(st, Tb, stride_k, kt, lane);
++        lds_fence();
++        const uint4 xv = *reinterpret_cast<const uint4*>(xrow + kt * 16 + 8 * h);
++        const uint32_t xarr[4] = {xv.x, xv.y, xv.z, xv.w};
++        mul24_dot2_8tiles<K2>(st, win, xarr, s);
++        __builtin_amdgcn_wave_barrier();
++    }
++#pragma unroll
++    for (int t = 0; t < 8; ++t) {
++        const float tot = s[t] + partner(s[t]);
++        if (lane < 16) red[t * 16 + lane] = tot;
++    }
++    lds_fence();
++    const int c4 = 4 * lane;
++    float v[4] = {red[c4], red[c4 + 1], red[c4 + 2], red[c4 + 3]};
++    fwht128(v, lane);
++    const int col = nb * 128 + c4;
++    const long long oidx = static_cast<long long>(p) * N_inter + col;
++    const long long ecol = static_cast<long long>(e) * N_inter + col;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const float sv = (svh != nullptr) ? __half2float(svh[ecol + j]) : 1.0f;
++        const float xv = v[j] * kMul24Scale * kHadScale * sv;
++        inter[oidx + j] = f32_to_bf16_rn(clamped_relu2(xv, clamp_scale, inv_clamp_scale));
++    }
++    __builtin_amdgcn_wave_barrier();
++}
++
++template <int K2>
++__device__ __attribute__((noinline)) void w2_mul24_slot_k2(const uint16_t* inter_p, const __half* suh_row,
++                                                            const __half* svh_row, const uint32_t* T, int32_t nb,
++                                                            int32_t K_latent, int32_t N_inter, float wt, int lane,
++                                                            uint32_t* st, float* red, __half* xrot, float (&acc4)[4]) {
++    constexpr int TW = 4 * K2;
++    const int NTILES = K_latent >> 4;
++    const int KBLKS = N_inter >> 7;
++    const long long stride_k = static_cast<long long>(NTILES) * TW;
++    const uint32_t* Tb = T + static_cast<long long>(nb * 8) * TW;
++    const Mul24Win<K2> win(lane);
++    const int h = lane >> 4;
++    float s[8];
++#pragma unroll
++    for (int t = 0; t < 8; ++t) s[t] = 0.0f;
++    for (int kb = 0; kb < KBLKS; ++kb) {
++        const int col = kb * 128 + 4 * lane;
++        float rv[4];
++        load_bf16_4(inter_p + col, rv);
++        if (suh_row != nullptr) {
++            float sv[4];
++            load_f16_4(suh_row + col, sv);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) rv[j] *= sv[j];
++        }
++        fwht128(rv, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) xrot[4 * lane + j] = __float2half_rn(opaque(rv[j] * kHadScale));
++#pragma unroll
++        for (int t = 0; t < 8; ++t) {
++            const int kt = kb * 8 + t;
++            stage8<K2>(st, Tb, stride_k, kt, lane);
++            lds_fence();
++            const uint4 xv = *reinterpret_cast<const uint4*>(xrot + t * 16 + 8 * h);
++            const uint32_t xarr[4] = {xv.x, xv.y, xv.z, xv.w};
++            mul24_dot2_8tiles<K2>(st, win, xarr, s);
++            __builtin_amdgcn_wave_barrier();
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < 8; ++t) {
++        const float tot = s[t] + partner(s[t]);
++        if (lane < 16) red[t * 16 + lane] = tot;
++    }
++    lds_fence();
++    const int c4 = 4 * lane;
++    float v[4] = {red[c4], red[c4 + 1], red[c4 + 2], red[c4 + 3]};
++    fwht128(v, lane);
++    const int col = nb * 128 + c4;
++    const float sc = kMul24Scale * kHadScale;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const float sv = (svh_row != nullptr) ? __half2float(svh_row[col + j]) : 1.0f;
++        acc4[j] = fmaf(wt, v[j] * sc * sv, acc4[j]);
++    }
++    __builtin_amdgcn_wave_barrier();
++}
++
++template <int K2>
++__device__ __forceinline__ i32x2 mul24_tile_b_u8(const uint32_t* tw, const Mul24Win<K2>& win) {
++    constexpr int D = Mul24Win<K2>::D;
++    uint32_t p[4];
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++        const uint32_t u = __builtin_amdgcn_alignbit(tw[win.hi[q]], tw[win.lo[q]], win.sh[q]);
++        p[q] = mul24_pair_u8<D>(u);
++    }
++    return i32x2{static_cast<int>(p[0] | (p[1] << 16)), static_cast<int>(p[2] | (p[3] << 16))};
++}
++
++template <int K2>
++__device__ __forceinline__ void dense_i8_mul24_k2(const int8_t* xq, const float* x_scale, const float* x_sum,
++                                                  const uint32_t* T, long long stride_k, long long stride_nb,
++                                                  const __half* svh, void* y, int y_dtype, int rows, int N, int K,
++                                                  int nb, int wave, int nwaves, int lane, uint32_t* twst, float* epi) {
++    constexpr int TW = 4 * K2;
++    const int nkt = K >> 4;
++    const Mul24Win<K2> win(lane);
++    const uint32_t* Tb = T + static_cast<long long>(nb) * stride_nb;
++    for (int m0 = 0; m0 < rows; m0 += 16) {
++        for (int nt = wave; nt < 8; nt += nwaves) {
++            i32x8 acc;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) acc[i] = 0;
++            for (int kt = 0; kt < nkt; ++kt) {
++                const uint32_t* tp = Tb + static_cast<long long>(kt) * stride_k + static_cast<long long>(nt) * TW;
++                for (int i = lane; i < TW; i += 32) twst[i] = tp[i];
++                lds_fence();
++                const i32x2 b = mul24_tile_b_u8<K2>(twst, win);
++                const int row = m0 + (lane & 15);
++                const int kh = lane >> 4;
++                i32x2 a = i32x2{0, 0};
++                if (row < rows) {
++                    const uint2 raw = *reinterpret_cast<const uint2*>(xq + static_cast<size_t>(row) * K + kt * 16 + 8 * kh);
++                    a = i32x2{static_cast<int>(raw.x), static_cast<int>(raw.y)};
++                }
++                acc = wmma_i8(a, b, acc);
++                __builtin_amdgcn_wave_barrier();
++            }
++            const int h = lane >> 4;
++            const int col = nt * 16 + (lane & 15);
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++                const int row = m0 + 8 * h + r;
++                float val = 0.0f;
++                if (row < rows) val = fmaf(kMul24Scale * x_scale[row], static_cast<float>(acc[r]), kMul24Bias * x_sum[row]);
++                epi[(8 * h + r) * 128 + col] = val;
++            }
++        }
++        __syncthreads();
++        for (int r = wave; r < 16; r += nwaves) {
++            const int row = m0 + r;
++            if (row >= rows) continue;
++            const int colb = nb * 128 + 4 * lane;
++            float v[4];
++            v[0] = epi[r * 128 + 4 * lane + 0];
++            v[1] = epi[r * 128 + 4 * lane + 1];
++            v[2] = epi[r * 128 + 4 * lane + 2];
++            v[3] = epi[r * 128 + 4 * lane + 3];
++            fwht128(v, lane);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float sv = (svh != nullptr) ? __half2float(svh[colb + j]) : 1.0f;
++                v[j] = v[j] * kHadScale * sv;
++            }
++            store_out4(y, y_dtype, static_cast<long long>(row) * N + colb, v);
++        }
++        __syncthreads();
++    }
++}
++
++}  // namespace
++
++extern "C" {
++
++__global__ void __launch_bounds__(256) tf_ml5_exl3_mul24_dense_dot2(
++    const __half* __restrict__ xh, const uint32_t* __restrict__ T, int64_t stride_k, int64_t stride_nb,
++    const __half* __restrict__ svh, void* y, int32_t y_dtype, int32_t rows, int32_t N, int32_t K, int32_t k2) {
++    const int wave = static_cast<int>(threadIdx.x >> 5);
++    if (wave >= 8) return;
++    const int lane = static_cast<int>(threadIdx.x & 31u);
++    const int wpb = static_cast<int>(blockDim.x >> 5);
++    const int gwave = linear_block() * wpb + wave;
++    const int total_waves = grid_blocks() * wpb;
++    __shared__ __align__(16) uint32_t sh_stage[8][512];
++    __shared__ float sh_red[8][128];
++#define ML5_M24_DD_CASE(K2_) case K2_: dense_dot2_mul24_k2<K2_>(xh, T, stride_k, stride_nb, svh, y, y_dtype, rows, N, K, gwave, total_waves, lane, sh_stage[wave], sh_red[wave]); break;
++    switch (k2) {
++        ML5_M24_DD_CASE(2)
++        ML5_M24_DD_CASE(3)
++        ML5_M24_DD_CASE(4)
++        ML5_M24_DD_CASE(5)
++        ML5_M24_DD_CASE(6)
++        ML5_M24_DD_CASE(7)
++        ML5_M24_DD_CASE(8)
++        ML5_M24_DD_CASE(9)
++        ML5_M24_DD_CASE(10)
++        ML5_M24_DD_CASE(12)
++        ML5_M24_DD_CASE(14)
++        ML5_M24_DD_CASE(16)
++        default: break;
++    }
++#undef ML5_M24_DD_CASE
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_exl3_mul24_dense_i8_wmma(
++    const int8_t* __restrict__ xq, const float* __restrict__ x_scale, const float* __restrict__ x_sum,
++    const uint32_t* __restrict__ T, int64_t stride_k, int64_t stride_nb, const __half* __restrict__ svh,
++    void* y, int32_t y_dtype, int32_t rows, int32_t N, int32_t K, int32_t k2) {
++    const int wave = static_cast<int>(threadIdx.x >> 5);
++    const int nwaves = static_cast<int>(blockDim.x >> 5);
++    const int lane = static_cast<int>(threadIdx.x & 31u);
++    __shared__ __align__(16) uint32_t sh_tw[8][64];
++    __shared__ float sh_epi[16 * 128];
++    const int nb_count = N >> 7;
++    const int linb = linear_block();
++    const int total_blocks = grid_blocks();
++    for (int nb = linb; nb < nb_count; nb += total_blocks) {
++#define ML5_M24_I8_CASE(K2_) case K2_: dense_i8_mul24_k2<K2_>(xq, x_scale, x_sum, T, stride_k, stride_nb, svh, y, y_dtype, rows, N, K, nb, wave, nwaves, lane, sh_tw[wave], sh_epi); break;
++        switch (k2) {
++            ML5_M24_I8_CASE(2)
++            ML5_M24_I8_CASE(3)
++            ML5_M24_I8_CASE(4)
++            ML5_M24_I8_CASE(5)
++            ML5_M24_I8_CASE(6)
++            ML5_M24_I8_CASE(7)
++            ML5_M24_I8_CASE(8)
++            ML5_M24_I8_CASE(9)
++            ML5_M24_I8_CASE(10)
++            ML5_M24_I8_CASE(12)
++            ML5_M24_I8_CASE(14)
++            ML5_M24_I8_CASE(16)
++            default: break;
++        }
++#undef ML5_M24_I8_CASE
++    }
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_exl3_mul24_moe_w1_relu2(
++    const __half* __restrict__ x_rot, const uint64_t* __restrict__ w1_trellis_ptrs,
++    const int32_t* __restrict__ w1_k2, const __half* __restrict__ w1_svh, const int32_t* __restrict__ top_ids,
++    uint16_t* __restrict__ inter, int32_t rows, int32_t topk, int32_t N_inter, int32_t K_latent,
++    float clamp_scale, float inv_clamp_scale) {
++    const int wave = static_cast<int>(threadIdx.x >> 5);
++    if (wave >= 8) return;
++    const int lane = static_cast<int>(threadIdx.x & 31u);
++    const int wpb = static_cast<int>(blockDim.x >> 5);
++    const int gwave = linear_block() * wpb + wave;
++    const int total_waves = grid_blocks() * wpb;
++    const int nblk = N_inter >> 7;
++    const int total = rows * topk * nblk;
++    __shared__ __align__(16) uint32_t sh_stage[8][512];
++    __shared__ float sh_red[8][128];
++    for (int item = gwave; item < total; item += total_waves) {
++        const int p = item / nblk;
++        const int nb = item - p * nblk;
++        const int e = top_ids[p];
++        if (e < 0 || w1_k2[e] == 0 || w1_trellis_ptrs[e] == 0) {
++            const long long zb = static_cast<long long>(p) * N_inter + nb * 128 + 4 * lane;
++            inter[zb] = 0; inter[zb + 1] = 0; inter[zb + 2] = 0; inter[zb + 3] = 0;
++            continue;
++        }
++        const int32_t k2 = w1_k2[e];
++        const uint32_t* T = reinterpret_cast<const uint32_t*>(w1_trellis_ptrs[e]);
++#define ML5_M24_W1_CASE(K2_) case K2_: w1_mul24_k2<K2_>(x_rot, T, w1_svh, e, p, nb, N_inter, K_latent, clamp_scale, inv_clamp_scale, inter, lane, sh_stage[wave], sh_red[wave]); break;
++        switch (k2) {
++            ML5_M24_W1_CASE(2)
++            ML5_M24_W1_CASE(3)
++            ML5_M24_W1_CASE(4)
++            ML5_M24_W1_CASE(5)
++            ML5_M24_W1_CASE(6)
++            ML5_M24_W1_CASE(7)
++            ML5_M24_W1_CASE(8)
++            ML5_M24_W1_CASE(9)
++            ML5_M24_W1_CASE(10)
++            ML5_M24_W1_CASE(12)
++            ML5_M24_W1_CASE(14)
++            ML5_M24_W1_CASE(16)
++            default: break;
++        }
++#undef ML5_M24_W1_CASE
++    }
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_exl3_mul24_moe_w2_accum(
++    const uint16_t* __restrict__ inter, __half* __restrict__ inter_rot_scratch,
++    const uint64_t* __restrict__ w2_trellis_ptrs, const int32_t* __restrict__ w2_k2, const __half* __restrict__ w2_suh,
++    const __half* __restrict__ w2_svh, const int32_t* __restrict__ top_ids, const float* __restrict__ top_weights,
++    uint16_t* __restrict__ out, int32_t rows, int32_t topk, int32_t K_latent, int32_t N_inter) {
++    (void)inter_rot_scratch;
++    const int wave = static_cast<int>(threadIdx.x >> 5);
++    if (wave >= 8) return;
++    const int lane = static_cast<int>(threadIdx.x & 31u);
++    const int wpb = static_cast<int>(blockDim.x >> 5);
++    const int gwave = linear_block() * wpb + wave;
++    const int total_waves = grid_blocks() * wpb;
++    const int kblk = K_latent >> 7;
++    const int total = rows * kblk;
++    __shared__ __align__(16) uint32_t sh_stage[8][512];
++    __shared__ float sh_red[8][128];
++    __shared__ __align__(16) __half sh_xrot[8][128];
++    for (int item = gwave; item < total; item += total_waves) {
++        const int row = item / kblk;
++        const int nb = item - row * kblk;
++        float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++        for (int slot = 0; slot < topk; ++slot) {
++            const int p = row * topk + slot;
++            const int e = top_ids[p];
++            if (e < 0 || w2_k2[e] == 0 || w2_trellis_ptrs[e] == 0) continue;
++            const int32_t k2 = w2_k2[e];
++            const uint32_t* T = reinterpret_cast<const uint32_t*>(w2_trellis_ptrs[e]);
++            const uint16_t* inter_p = inter + static_cast<long long>(p) * N_inter;
++            const __half* suh_row = (w2_suh != nullptr) ? (w2_suh + static_cast<long long>(e) * N_inter) : nullptr;
++            const __half* svh_row = (w2_svh != nullptr) ? (w2_svh + static_cast<long long>(e) * K_latent) : nullptr;
++            const float wt = top_weights[p];
++#define ML5_M24_W2_CASE(K2_) case K2_: w2_mul24_slot_k2<K2_>(inter_p, suh_row, svh_row, T, nb, K_latent, N_inter, wt, lane, sh_stage[wave], sh_red[wave], sh_xrot[wave], acc4); break;
++            switch (k2) {
++                ML5_M24_W2_CASE(2)
++                ML5_M24_W2_CASE(3)
++                ML5_M24_W2_CASE(4)
++                ML5_M24_W2_CASE(5)
++                ML5_M24_W2_CASE(6)
++                ML5_M24_W2_CASE(7)
++                ML5_M24_W2_CASE(8)
++                ML5_M24_W2_CASE(9)
++                ML5_M24_W2_CASE(10)
++                ML5_M24_W2_CASE(12)
++                ML5_M24_W2_CASE(14)
++                ML5_M24_W2_CASE(16)
++                default: break;
++            }
++#undef ML5_M24_W2_CASE
++        }
++        const long long ob = static_cast<long long>(row) * K_latent + nb * 128 + 4 * lane;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) out[ob + j] = f32_to_bf16_rn(acc4[j]);
++    }
++}
++
++}  // extern "C"
+diff --git a/zig/kernels/hip/mistral5/gemm_moe.hip b/zig/kernels/hip/mistral5/gemm_moe.hip
+index 0888169e..63c00d2a 100644
+--- a/zig/kernels/hip/mistral5/gemm_moe.hip
++++ b/zig/kernels/hip/mistral5/gemm_moe.hip
+@@ -102,6 +102,51 @@ __device__ __forceinline__ void bf16_gemv_body(const uint16_t* __restrict__ W, c
+     }
+ }
+ 
++template <bool F32OUT>
++__device__ __forceinline__ void i8w32_gemv_body(const int8_t* __restrict__ W, const __half* __restrict__ scales,
++                                                 const uint16_t* __restrict__ x, void* __restrict__ y,
++                                                 int32_t rows, int32_t N, int32_t K) {
++    const int warps = static_cast<int>(blockDim.x >> 5);
++    const int warp_id = static_cast<int>(threadIdx.x >> 5);
++    const int lane = static_cast<int>(threadIdx.x & 31u);
++    const int total_x = static_cast<int>(gridDim.x) * warps;
++    const int ngroups = K >> 5;
++    const int sub = lane >> 3;
++    const int b4 = lane & 7;
++    for (int batch_row = static_cast<int>(blockIdx.y); batch_row < rows; batch_row += static_cast<int>(gridDim.y)) {
++        const uint16_t* xrow = x + static_cast<int64_t>(batch_row) * K;
++        for (int row = static_cast<int>(blockIdx.x) * warps + warp_id; row < N; row += total_x) {
++            const uint8_t* wrow = reinterpret_cast<const uint8_t*>(W + static_cast<int64_t>(row) * K);
++            const __half* srow = scales + static_cast<int64_t>(row) * ngroups;
++            float acc = 0.0f;
++            for (int g = sub; g < ngroups; g += 4) {
++                const int off = g * 32 + b4 * 4;
++                const uint32_t wv = *reinterpret_cast<const uint32_t*>(wrow + off);
++                const uint2 xv = *reinterpret_cast<const uint2*>(xrow + off);
++                const float sc = __half2float(__ldg(srow + g));
++                float d = fmaf(static_cast<float>(static_cast<int8_t>(wv & 0xffu)),
++                               bf16_to_f32(static_cast<uint16_t>(xv.x & 0xffffu)), 0.0f);
++                d = fmaf(static_cast<float>(static_cast<int8_t>((wv >> 8) & 0xffu)),
++                         bf16_to_f32(static_cast<uint16_t>(xv.x >> 16)), d);
++                d = fmaf(static_cast<float>(static_cast<int8_t>((wv >> 16) & 0xffu)),
++                         bf16_to_f32(static_cast<uint16_t>(xv.y & 0xffffu)), d);
++                d = fmaf(static_cast<float>(static_cast<int8_t>(wv >> 24)),
++                         bf16_to_f32(static_cast<uint16_t>(xv.y >> 16)), d);
++                acc = fmaf(sc, d, acc);
++            }
++            acc = wave_reduce_sum(acc);
++            if (lane == 0) {
++                const int64_t oidx = static_cast<int64_t>(batch_row) * N + row;
++                if constexpr (F32OUT) {
++                    static_cast<float*>(y)[oidx] = acc;
++                } else {
++                    static_cast<uint16_t*>(y)[oidx] = f32_to_bf16_rn(acc);
++                }
++            }
++        }
++    }
++}
++
+ }  // namespace
+ 
+ extern "C" {
+@@ -159,6 +204,18 @@ __global__ void __launch_bounds__(256) tf_ml5_bf16_gemv_f32out(
+     bf16_gemv_body<true>(W, x, y, rows, N, K);
+ }
+ 
++__global__ void __launch_bounds__(256) tf_ml5_i8w32_gemv(
++    const int8_t* __restrict__ W, const __half* __restrict__ scales, const uint16_t* __restrict__ x,
++    uint16_t* __restrict__ y, int32_t rows, int32_t N, int32_t K) {
++    i8w32_gemv_body<false>(W, scales, x, y, rows, N, K);
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_i8w32_gemv_f32out(
++    const int8_t* __restrict__ W, const __half* __restrict__ scales, const uint16_t* __restrict__ x,
++    float* __restrict__ y, int32_t rows, int32_t N, int32_t K) {
++    i8w32_gemv_body<true>(W, scales, x, y, rows, N, K);
++}
++
+ __global__ void __launch_bounds__(256) tf_ml5_router_topk(
+     const float* __restrict__ logits, const float* __restrict__ bias,
+     int32_t* __restrict__ top_ids, float* __restrict__ top_weights,
+diff --git a/zig/kernels/hip/mistral5/ops.hip b/zig/kernels/hip/mistral5/ops.hip
+index 3fc1994b..e02b9c31 100644
+--- a/zig/kernels/hip/mistral5/ops.hip
++++ b/zig/kernels/hip/mistral5/ops.hip
+@@ -120,6 +120,52 @@ __global__ void __launch_bounds__(256) tf_ml5_embed_lookup_q8(
+     out[c] = f32_to_bf16_rn(v);
+ }
+ 
++__global__ void __launch_bounds__(256) tf_ml5_embed_init_i8w32_indirect(
++    const int8_t* __restrict__ tok_qw, const __half* __restrict__ tok_scales,
++    const uint16_t* __restrict__ vision_override, float* __restrict__ streams,
++    const int32_t* __restrict__ d_meta, int32_t num_res, int32_t dim) {
++    const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
++    if (c >= dim) return;
++    const int32_t flags = d_meta[3];
++    const int32_t tid = d_meta[0];
++    const float v = ((flags & 1) != 0 && vision_override != nullptr)
++        ? bf16_to_f32(vision_override[c])
++        : static_cast<float>(tok_qw[(int64_t)tid * dim + c]) *
++              __half2float(tok_scales[(int64_t)tid * (dim >> 5) + (c >> 5)]);
++    for (int32_t r = 0; r < num_res; ++r) streams[(int64_t)r * dim + c] = v;
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_embed_init_i8w32_rows(
++    const int8_t* __restrict__ tok_qw, const __half* __restrict__ tok_scales,
++    const int32_t* __restrict__ token_ids, const uint16_t* __restrict__ vision_embeds,
++    const int32_t* __restrict__ vision_row_map, float* __restrict__ streams,
++    int32_t rows, int32_t num_res, int32_t dim) {
++    const int32_t row = blockIdx.x;
++    const int32_t c = blockIdx.y * blockDim.x + threadIdx.x;
++    if (row >= rows || c >= dim) return;
++    const int32_t vis_idx = (vision_row_map != nullptr) ? vision_row_map[row] : -1;
++    float v;
++    if (vis_idx >= 0 && vision_embeds != nullptr) {
++        v = bf16_to_f32(vision_embeds[(int64_t)vis_idx * dim + c]);
++    } else {
++        const int64_t tid = token_ids[row];
++        const float sc = __half2float(tok_scales[tid * (dim >> 5) + (c >> 5)]);
++        v = static_cast<float>(tok_qw[tid * dim + c]) * sc;
++    }
++    float* base = streams + (int64_t)row * num_res * dim + c;
++    for (int32_t r = 0; r < num_res; ++r) base[(int64_t)r * dim] = v;
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_embed_lookup_i8w32(
++    const int8_t* __restrict__ tok_qw, const __half* __restrict__ tok_scales,
++    uint16_t* __restrict__ out, int32_t token_id, int32_t dim) {
++    const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
++    if (c >= dim) return;
++    const float sc = __half2float(tok_scales[(int64_t)token_id * (dim >> 5) + (c >> 5)]);
++    const float v = static_cast<float>(tok_qw[(int64_t)token_id * dim + c]) * sc;
++    out[c] = f32_to_bf16_rn(v);
++}
++
+ __global__ void __launch_bounds__(256) tf_ml5_wide_read_rms_norm(
+     const float* __restrict__ streams, const uint16_t* __restrict__ read_logit,
+     const uint16_t* __restrict__ norm_w, uint16_t* __restrict__ out,
+diff --git a/zig/src/families/mistral5/hip_engine.zig b/zig/src/families/mistral5/hip_engine.zig
+index d4e83b99..740c765c 100644
+--- a/zig/src/families/mistral5/hip_engine.zig
++++ b/zig/src/families/mistral5/hip_engine.zig
+@@ -8,12 +8,15 @@ const kv_nvme = @import("kv_nvme.zig");
+ const types = @import("hip_types.zig");
+ const loader = @import("hip_loader.zig");
+ const steps = @import("hip_steps.zig");
++const hip_prefill = @import("hip_prefill.zig");
+ const hip_mtp = @import("hip_mtp.zig");
+ const cuda_types = @import("cuda_types.zig");
+ const Allocator = std.mem.Allocator;
+ const Hip = hip_api.Hip;
+ const HipStream = hip_api.HipStream;
+ 
++pub const prefill_chunk_max: usize = 32;
++
+ pub const ReduceBuf = enum {
+     mixer_out,
+     ffn_out,
+@@ -30,6 +33,8 @@ pub const RankState = struct {
+     tok_embeddings: u64 = 0,
+     tok_embed_qweight: u64 = 0,
+     tok_embed_scale: u64 = 0,
++    tok_embed_i8w32: u64 = 0,
++    tok_embed_i8w32_scales: u64 = 0,
+     readout_logit: u64 = 0,
+     final_norm: u64 = 0,
+     lm_head: types.LinearWeight = .{},
+@@ -41,6 +46,9 @@ pub const RankState = struct {
+ 
+     d_step_meta: u64 = 0,
+     vision_override: u64 = 0,
++    prefill_token_ids: u64 = 0,
++    prefill_vis_map: u64 = 0,
++    prefill_vis_embeds: u64 = 0,
+     streams: u64 = 0,
+     norm_buf: u64 = 0,
+     shortcut_buf: u64 = 0,
+@@ -219,8 +227,8 @@ pub const HipEngine = struct {
+ 
+         if (opts.tp_size > 1) {
+             self.initCollectives(opts.devices[0..opts.tp_size]);
+-            self.host_reduce_a = try a.alloc(u16, cfg.dim);
+-            self.host_reduce_b = try a.alloc(u16, cfg.dim);
++            self.host_reduce_a = try a.alloc(u16, prefill_chunk_max * cfg.dim);
++            self.host_reduce_b = try a.alloc(u16, prefill_chunk_max * cfg.dim);
+         }
+ 
+         try loader.allocExpertStorage(&self);
+@@ -314,6 +322,8 @@ pub const HipEngine = struct {
+         if (std.mem.eql(u8, name, "tok_embeddings.weight")) return .{ .alloc_into = &rk.tok_embeddings };
+         if (std.mem.eql(u8, name, "tok_embeddings.qweight")) return .{ .alloc_into = &rk.tok_embed_qweight };
+         if (std.mem.eql(u8, name, "tok_embeddings.scale")) return .{ .alloc_into = &rk.tok_embed_scale };
++        if (std.mem.eql(u8, name, "tok_embeddings.int8_w32")) return .{ .alloc_into = &rk.tok_embed_i8w32 };
++        if (std.mem.eql(u8, name, "tok_embeddings.int8_w32_scales")) return .{ .alloc_into = &rk.tok_embed_i8w32_scales };
+         if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) return .{ .alloc_into = &rk.readout_logit };
+         if (std.mem.eql(u8, name, "norm.weight")) return .{ .alloc_into = &rk.final_norm };
+         if (types.matchLinear(&rk.lm_head, name, "output", .column_split)) |t| return t;
+@@ -437,6 +447,34 @@ pub const HipEngine = struct {
+         return cuda_types.sampleF32Logits(raw, temperature, top_p, min_p, rng.?);
+     }
+ 
++    pub fn forwardPrefillChunk(
++        self: *HipEngine,
++        slot: usize,
++        token_ids: []const u32,
++        start_pos: u32,
++        vision_bf16_rows: ?[]const u8,
++        vision_row_map: ?[]const i32,
++        compute_logits: bool,
++        temperature: f32,
++        top_p: f32,
++        min_p: f32,
++        rng: ?*std.Random.DefaultPrng,
++    ) !u32 {
++        return hip_prefill.forwardPrefillChunk(
++            self,
++            slot,
++            token_ids,
++            start_pos,
++            vision_bf16_rows,
++            vision_row_map,
++            compute_logits,
++            temperature,
++            top_p,
++            min_p,
++            rng,
++        );
++    }
++
+     pub fn forwardMtpDraft(self: *HipEngine, slot: usize, next_token_id: u32, pos: u32) !u32 {
+         return hip_mtp.forwardMtpDraft(self, slot, next_token_id, pos);
+     }
+diff --git a/zig/src/families/mistral5/hip_loader.zig b/zig/src/families/mistral5/hip_loader.zig
+index cc88cac2..49a3ceba 100644
+--- a/zig/src/families/mistral5/hip_loader.zig
++++ b/zig/src/families/mistral5/hip_loader.zig
+@@ -124,55 +124,59 @@ pub fn allocRuntimeBuffers(eng: anytype) !void {
+             }
+         }
+ 
++        const m_max: usize = @import("hip_engine.zig").prefill_chunk_max;
+         rk.d_step_meta = try rk.trackAlloc(&eng.hip, 16);
+         rk.vision_override = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.streams = try rk.trackAlloc(&eng.hip, cfg.wide_residual.num_residuals * dim * 4);
+-        rk.norm_buf = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.shortcut_buf = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.mixer_out = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.ffn_in = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.ffn_out = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.shared_out = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.routed_out = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.comm_scratch = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.dense_inter = try rk.trackAlloc(&eng.hip, @max(@as(usize, rk.dims.dense_hidden), @as(usize, rk.dims.shared_hidden)) * 2);
+-        rk.gdp_q = try rk.trackAlloc(&eng.hip, q_dim * 2);
+-        rk.gdp_k = try rk.trackAlloc(&eng.hip, k_dim * 2);
+-        rk.gdp_v = try rk.trackAlloc(&eng.hip, v_dim * 2);
+-        rk.gdp_q_c = try rk.trackAlloc(&eng.hip, q_dim * 2);
+-        rk.gdp_k_c = try rk.trackAlloc(&eng.hip, k_dim * 2);
+-        rk.gdp_v_c = try rk.trackAlloc(&eng.hip, v_dim * 2);
+-        rk.gdp_gate = try rk.trackAlloc(&eng.hip, o_dim * 2);
+-        rk.gdp_decay_logit = try rk.trackAlloc(&eng.hip, gdp_h * 2);
+-        rk.gdp_beta_logit = try rk.trackAlloc(&eng.hip, gdp_h * cfg.gdp.num_householder * 2);
+-        rk.gdp_g = try rk.trackAlloc(&eng.hip, gdp_h * 4);
+-        rk.gdp_out = try rk.trackAlloc(&eng.hip, o_dim * 2);
+-        rk.gdp_norm_out = try rk.trackAlloc(&eng.hip, o_dim * 2);
+-        rk.mqa_q = try rk.trackAlloc(&eng.hip, mqa_h * cfg.head_dim * 2);
+-        rk.mqa_k = try rk.trackAlloc(&eng.hip, @as(usize, cfg.head_dim) * 2);
+-        rk.mqa_v = try rk.trackAlloc(&eng.hip, @as(usize, cfg.head_dim) * 2);
+-        rk.mqa_out = try rk.trackAlloc(&eng.hip, mqa_h * cfg.head_dim * 2);
+-        rk.idx_q_norm = try rk.trackAlloc(&eng.hip, dim * 2);
+-        rk.idx_q = try rk.trackAlloc(&eng.hip, @as(usize, cfg.dsa.n_heads) * cfg.dsa.head_dim * 2);
+-        rk.idx_weights = try rk.trackAlloc(&eng.hip, @as(usize, cfg.dsa.n_heads) * 4);
+-        rk.idx_k_raw = try rk.trackAlloc(&eng.hip, @as(usize, cfg.dsa.head_dim) * 2);
+-        rk.idx_k = try rk.trackAlloc(&eng.hip, @as(usize, cfg.dsa.head_dim) * 2);
+-        rk.idx_scores = try rk.trackAlloc(&eng.hip, @as(usize, eng.max_seq) * 4);
+-        rk.topk_indices_buf = try rk.trackAlloc(&eng.hip, @as(usize, cfg.dsa.topk) * 4);
+-        rk.router_logits = try rk.trackAlloc(&eng.hip, E * 4);
+-        rk.top_ids = try rk.trackAlloc(&eng.hip, 16 * 4);
+-        rk.top_weights = try rk.trackAlloc(&eng.hip, 16 * 4);
+-        rk.latent_in = try rk.trackAlloc(&eng.hip, latent * 2);
++        rk.prefill_token_ids = try rk.trackAlloc(&eng.hip, m_max * 4);
++        rk.prefill_vis_map = try rk.trackAlloc(&eng.hip, m_max * 4);
++        rk.prefill_vis_embeds = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.streams = try rk.trackAlloc(&eng.hip, m_max * cfg.wide_residual.num_residuals * dim * 4);
++        rk.norm_buf = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.shortcut_buf = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.mixer_out = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.ffn_in = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.ffn_out = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.shared_out = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.routed_out = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.comm_scratch = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.dense_inter = try rk.trackAlloc(&eng.hip, m_max * @max(@as(usize, rk.dims.dense_hidden), @as(usize, rk.dims.shared_hidden)) * 2);
++        rk.gdp_q = try rk.trackAlloc(&eng.hip, m_max * q_dim * 2);
++        rk.gdp_k = try rk.trackAlloc(&eng.hip, m_max * k_dim * 2);
++        rk.gdp_v = try rk.trackAlloc(&eng.hip, m_max * v_dim * 2);
++        rk.gdp_q_c = try rk.trackAlloc(&eng.hip, m_max * q_dim * 2);
++        rk.gdp_k_c = try rk.trackAlloc(&eng.hip, m_max * k_dim * 2);
++        rk.gdp_v_c = try rk.trackAlloc(&eng.hip, m_max * v_dim * 2);
++        rk.gdp_gate = try rk.trackAlloc(&eng.hip, m_max * o_dim * 2);
++        rk.gdp_decay_logit = try rk.trackAlloc(&eng.hip, m_max * gdp_h * 2);
++        rk.gdp_beta_logit = try rk.trackAlloc(&eng.hip, m_max * gdp_h * cfg.gdp.num_householder * 2);
++        rk.gdp_g = try rk.trackAlloc(&eng.hip, m_max * gdp_h * 4);
++        rk.gdp_out = try rk.trackAlloc(&eng.hip, m_max * o_dim * 2);
++        rk.gdp_norm_out = try rk.trackAlloc(&eng.hip, m_max * o_dim * 2);
++        rk.mqa_q = try rk.trackAlloc(&eng.hip, m_max * mqa_h * cfg.head_dim * 2);
++        rk.mqa_k = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.head_dim) * 2);
++        rk.mqa_v = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.head_dim) * 2);
++        rk.mqa_out = try rk.trackAlloc(&eng.hip, m_max * mqa_h * cfg.head_dim * 2);
++        rk.idx_q_norm = try rk.trackAlloc(&eng.hip, m_max * dim * 2);
++        rk.idx_q = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.dsa.n_heads) * cfg.dsa.head_dim * 2);
++        rk.idx_weights = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.dsa.n_heads) * 4);
++        rk.idx_k_raw = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.dsa.head_dim) * 2);
++        rk.idx_k = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.dsa.head_dim) * 2);
++        rk.idx_scores = try rk.trackAlloc(&eng.hip, m_max * @as(usize, eng.max_seq) * 4);
++        rk.topk_indices_buf = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.dsa.topk) * 4);
++        rk.router_logits = try rk.trackAlloc(&eng.hip, m_max * E * 4);
++        rk.top_ids = try rk.trackAlloc(&eng.hip, m_max * 16 * 4);
++        rk.top_weights = try rk.trackAlloc(&eng.hip, m_max * 16 * 4);
++        rk.latent_in = try rk.trackAlloc(&eng.hip, m_max * latent * 2);
+         const max_dense_k: usize = @max(@max(@as(usize, rk.dims.dense_hidden), dim * 2), o_dim);
+-        rk.exl3_dense_xh = try rk.trackAlloc(&eng.hip, max_dense_k * 2);
+-        rk.exl3_dense_xq = try rk.trackAlloc(&eng.hip, max_dense_k);
+-        rk.exl3_dense_xsc = try rk.trackAlloc(&eng.hip, 64 * 4);
+-        rk.exl3_dense_xsum = try rk.trackAlloc(&eng.hip, 64 * 4);
+-        rk.exl3_rot_in = try rk.trackAlloc(&eng.hip, @as(usize, cfg.moe.num_experts_per_tok) * latent * 2);
+-        rk.moe_inter = try rk.trackAlloc(&eng.hip, @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+-        rk.exl3_inter_rot = try rk.trackAlloc(&eng.hip, @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+-        rk.latent_out = try rk.trackAlloc(&eng.hip, latent * 2);
+-        rk.latent_norm = try rk.trackAlloc(&eng.hip, latent * 2);
++        rk.exl3_dense_xh = try rk.trackAlloc(&eng.hip, m_max * max_dense_k * 2);
++        rk.exl3_dense_xq = try rk.trackAlloc(&eng.hip, m_max * max_dense_k);
++        rk.exl3_dense_xsc = try rk.trackAlloc(&eng.hip, m_max * 4);
++        rk.exl3_dense_xsum = try rk.trackAlloc(&eng.hip, m_max * 4);
++        rk.exl3_rot_in = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.moe.num_experts_per_tok) * latent * 2);
++        rk.moe_inter = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
++        rk.exl3_inter_rot = try rk.trackAlloc(&eng.hip, m_max * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
++        rk.latent_out = try rk.trackAlloc(&eng.hip, m_max * latent * 2);
++        rk.latent_norm = try rk.trackAlloc(&eng.hip, m_max * latent * 2);
+         rk.mtp_embed_buf = try rk.trackAlloc(&eng.hip, dim * 2);
+         rk.mtp_hidden_buf = try rk.trackAlloc(&eng.hip, dim * 2);
+         rk.mtp_concat_buf = try rk.trackAlloc(&eng.hip, dim * 4);
+@@ -387,8 +391,20 @@ fn uploadTensorToRank(
+             try eng.hip.launch(rk.k.quantize_bf16_to_fp8, .{ @intCast(n_sh), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+             try eng.hip.syncDevice();
+         },
++        .i8w32_linear => |lt| {
++            const dims = try readShape2D(obj);
++            const eb: usize = if (lt.is_scale) 2 else 1;
++            const sl = try tp_plan.sliceMatrix2D(eng.a, raw, dims[0], dims[1], eb, lt.shard, rank, world);
++            defer eng.a.free(sl);
++            const gpu = try rk.trackAlloc(&eng.hip, sl.len);
++            try eng.hip.htod(gpu, sl);
++            if (lt.is_scale) lt.lin.i8w32_scales = gpu else lt.lin.i8w32_w = gpu;
++        },
+         .exl3_linear => |ex| {
+             switch (ex.kind) {
++                .mul1 => {
++                    ex.lin.exl3_mul24 = try parseMul1IsMul24(raw);
++                },
+                 .trellis => {
+                     const sh = try readShape3D(obj);
+                     if (sh[2] == 0 or (sh[2] % 8) != 0) return error.BadSafetensors;
+@@ -433,6 +449,10 @@ fn uploadTensorToRank(
+             const t = &ex.moe.exl3;
+             const owned = rk.dims.ownsExpert(ex.expert);
+             switch (ex.kind) {
++                .mul1 => {
++                    const is_m24 = try parseMul1IsMul24(raw);
++                    if (ex.is_w2) t.w2_mul24 = is_m24 else t.w1_mul24 = is_m24;
++                },
+                 .trellis => {
+                     const n_rows = if (ex.is_w2) latent else hidden_e;
+                     const k_cols = if (ex.is_w2) hidden_e else latent;
+@@ -480,6 +500,14 @@ fn uploadTensorToRank(
+     }
+ }
+ 
++fn parseMul1IsMul24(raw: []const u8) !bool {
++    if (raw.len != 4) return error.BadSafetensors;
++    const v = std.mem.readInt(u32, raw[0..4], .little);
++    if (v == 0x00DCD12D) return true;
++    if (v == 0x83DCD12D) return false;
++    return error.UnsupportedExl3Mul1;
++}
++
+ fn readShape1D(obj: std.json.ObjectMap) !usize {
+     const sv = obj.get("shape") orelse return error.BadSafetensors;
+     if (sv != .array or sv.array.items.len < 1 or sv.array.items[0] != .integer or sv.array.items[0].integer <= 0) {
+diff --git a/zig/src/families/mistral5/hip_mtp.zig b/zig/src/families/mistral5/hip_mtp.zig
+index e702188a..afaa2d96 100644
+--- a/zig/src/families/mistral5/hip_mtp.zig
++++ b/zig/src/families/mistral5/hip_mtp.zig
+@@ -16,7 +16,15 @@ pub fn forwardMtpDraft(eng: anytype, slot: usize, next_token_id: u32, pos: u32)
+     for (eng.ranks) |*rk| {
+         try eng.hip.setDevice(rk.device_id);
+         try eng.hip.htodAsync(rk.d_step_meta, std.mem.asBytes(&meta), rk.stream);
+-        if (rk.tok_embed_qweight != 0 and rk.tok_embed_scale != 0) {
++        if (rk.tok_embed_i8w32 != 0 and rk.tok_embed_i8w32_scales != 0) {
++            var pqw = rk.tok_embed_i8w32;
++            var psc = rk.tok_embed_i8w32_scales;
++            var po = rk.mtp_embed_buf;
++            var ptid: i32 = @intCast(next_token_id);
++            var pd = dim;
++            var args = [_]?*anyopaque{ &pqw, &psc, &po, &ptid, &pd };
++            try eng.hip.launchOn(rk.stream, rk.k.embed_lookup_i8w32, .{ (eng.cfg.dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        } else if (rk.tok_embed_qweight != 0 and rk.tok_embed_scale != 0) {
+             var pqw = rk.tok_embed_qweight;
+             var psc = rk.tok_embed_scale;
+             var po = rk.mtp_embed_buf;
+diff --git a/zig/src/families/mistral5/hip_ops.zig b/zig/src/families/mistral5/hip_ops.zig
+index f845fa8c..161af79e 100644
+--- a/zig/src/families/mistral5/hip_ops.zig
++++ b/zig/src/families/mistral5/hip_ops.zig
+@@ -1,23 +1,30 @@
+-//! Mistral 5 HIP kernel launch wrappers (EXL3 dot2 + gfx1201 exl3_int8 WMMA, verbatim BF16, FP8, norms, GDP).
++//! Mistral 5 HIP kernel launch wrappers (EXL3 MUL1/MUL24 dot2 + gfx1201 exl3_int8 WMMA, Int8W32, BF16, FP8, norms).
+ const types = @import("hip_types.zig");
+ 
+ pub fn gemvLinear(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64, y: u64, N: i32, K: i32, f32_out: bool) !void {
++    return gemvLinearRows(eng, rk, lin, x, y, 1, N, K, f32_out);
++}
++
++pub fn gemvLinearRows(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64, y: u64, rows: i32, N: i32, K: i32, f32_out: bool) !void {
+     if (lin.exl3_k2 != 0) {
+-        return gemvExl3Dense(eng, rk, lin, x, y, 1, N, K, if (f32_out) 2 else 1);
++        return gemvExl3Dense(eng, rk, lin, x, y, rows, N, K, if (f32_out) 2 else 1);
++    }
++    if (lin.i8w32_w != 0) {
++        return gemvI8W32Rows(eng, rk, lin.i8w32_w, lin.i8w32_scales, x, y, rows, N, K, f32_out);
+     }
+     if (lin.bf16_w != 0) {
+-        return gemvBf16(eng, rk, lin.bf16_w, x, y, N, K, f32_out);
++        return gemvBf16Rows(eng, rk, lin.bf16_w, x, y, rows, N, K, f32_out);
+     }
+     var pw = lin.w;
+     var psc = lin.scale;
+     var px = x;
+     var py = y;
+-    var rows: i32 = 1;
++    var pr = rows;
+     var pn = N;
+     var pk = K;
+-    var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &rows, &pn, &pk };
++    var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pr, &pn, &pk };
+     const fn_h = if (f32_out) rk.k.fp8_gemv_f32out else rk.k.fp8_gemv;
+-    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+ pub fn gemvExl3Dense(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64, y: u64, rows: i32, N: i32, K: i32, y_dtype: i32) !void {
+@@ -43,7 +50,8 @@ pub fn gemvExl3Dense(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64,
+         var pn = N;
+         var pk2 = k2;
+         var w_args = [_]?*anyopaque{ &pxq, &pxsc, &pxsum, &pt, &stride_k, &stride_nb, &psvh, &py, &pyd, &pr, &pn, &pk, &pk2 };
+-        try eng.hip.launchOn(rk.stream, rk.k.exl3_dense_i8_wmma, .{ @intCast(@divTrunc(N, 128)), 1, 1 }, .{ 256, 1, 1 }, 0, &w_args);
++        const fn_h = if (lin.exl3_mul24) rk.k.exl3_mul24_dense_i8_wmma else rk.k.exl3_dense_i8_wmma;
++        try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N, 128)), 1, 1 }, .{ 256, 1, 1 }, 0, &w_args);
+         return;
+     }
+     var px = x;
+@@ -60,69 +68,104 @@ pub fn gemvExl3Dense(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64,
+     var pn = N;
+     var pk2 = k2;
+     var l_args = [_]?*anyopaque{ &pxh, &pt, &stride_k, &stride_nb, &psvh, &py, &pyd, &pr, &pn, &pk, &pk2 };
+-    try eng.hip.launchOn(rk.stream, rk.k.exl3_dense_dot2, .{ @intCast(@divTrunc(N, 128)), 1, 1 }, .{ 128, 1, 1 }, 0, &l_args);
++    const fn_h = if (lin.exl3_mul24) rk.k.exl3_mul24_dense_dot2 else rk.k.exl3_dense_dot2;
++    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N, 128)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &l_args);
++}
++
++pub fn gemvI8W32Rows(eng: anytype, rk: anytype, w: u64, scales: u64, x: u64, y: u64, rows: i32, N: i32, K: i32, f32_out: bool) !void {
++    var pw = w;
++    var psc = scales;
++    var px = x;
++    var py = y;
++    var pr = rows;
++    var pn = N;
++    var pk = K;
++    var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pr, &pn, &pk };
++    const fn_h = if (f32_out) rk.k.i8w32_gemv_f32out else rk.k.i8w32_gemv;
++    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+ pub fn gemvBf16(eng: anytype, rk: anytype, w: u64, x: u64, y: u64, N: i32, K: i32, f32_out: bool) !void {
++    return gemvBf16Rows(eng, rk, w, x, y, 1, N, K, f32_out);
++}
++
++pub fn gemvBf16Rows(eng: anytype, rk: anytype, w: u64, x: u64, y: u64, rows: i32, N: i32, K: i32, f32_out: bool) !void {
+     var pw = w;
+     var px = x;
+     var py = y;
+-    var rows: i32 = 1;
++    var pr = rows;
+     var pn = N;
+     var pk = K;
+-    var args = [_]?*anyopaque{ &pw, &px, &py, &rows, &pn, &pk };
++    var args = [_]?*anyopaque{ &pw, &px, &py, &pr, &pn, &pk };
+     const fn_h = if (f32_out) rk.k.bf16_gemv_f32out else rk.k.bf16_gemv;
+-    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+ pub fn wideReadNorm(eng: anytype, rk: anytype, read_logit: u64, norm_w: u64, out: u64) !void {
+-    var pst = rk.streams;
++    return wideReadNormRows(eng, rk, rk.streams, read_logit, norm_w, out, 1);
++}
++
++pub fn wideReadNormRows(eng: anytype, rk: anytype, streams: u64, read_logit: u64, norm_w: u64, out: u64, rows: i32) !void {
++    var pst = streams;
+     var prl = read_logit;
+     var pnw = norm_w;
+     var pout = out;
+-    var rows: i32 = 1;
++    var pr = rows;
+     var nres: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+     var dim: i32 = @intCast(eng.cfg.dim);
+     var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &pst, &prl, &pnw, &pout, &rows, &nres, &dim, &eps };
+-    try eng.hip.launchOn(rk.stream, rk.k.wide_read_rms_norm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, (eng.cfg.dim + 256) * 4, &args);
++    var args = [_]?*anyopaque{ &pst, &prl, &pnw, &pout, &pr, &nres, &dim, &eps };
++    try eng.hip.launchOn(rk.stream, rk.k.wide_read_rms_norm, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, (eng.cfg.dim + 256) * 4, &args);
+ }
+ 
+ pub fn wideWrite(eng: anytype, rk: anytype, update: u64, conn: types.WideConnWeights) !void {
++    return wideWriteRows(eng, rk, update, conn, 1);
++}
++
++pub fn wideWriteRows(eng: anytype, rk: anytype, update: u64, conn: types.WideConnWeights, rows: i32) !void {
+     var pst = rk.streams;
+     var pup = update;
+     var pwl = conn.write_logit;
+     var prl = conn.retention_logit;
+-    var rows: i32 = 1;
++    var pr = rows;
+     var nres: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+     var dim: i32 = @intCast(eng.cfg.dim);
+     var mf: f32 = eng.cfg.wide_residual.max_forget;
+-    var args = [_]?*anyopaque{ &pst, &pup, &pwl, &prl, &rows, &nres, &dim, &mf };
+-    try eng.hip.launchOn(rk.stream, rk.k.wide_write, .{ (eng.cfg.dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    var args = [_]?*anyopaque{ &pst, &pup, &pwl, &prl, &pr, &nres, &dim, &mf };
++    const total: usize = @as(usize, @intCast(rows)) * eng.cfg.dim;
++    try eng.hip.launchOn(rk.stream, rk.k.wide_write, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+ pub fn rmsNorm(eng: anytype, rk: anytype, x: u64, w: u64, out: u64, dim: i32) !void {
++    return rmsNormRows(eng, rk, x, w, out, 1, dim);
++}
++
++pub fn rmsNormRows(eng: anytype, rk: anytype, x: u64, w: u64, out: u64, rows: i32, dim: i32) !void {
+     var px = x;
+     var pw = w;
+     var po = out;
+-    var rows: i32 = 1;
++    var pr = rows;
+     var pd = dim;
+     var peps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &px, &pw, &po, &rows, &pd, &peps };
+-    try eng.hip.launchOn(rk.stream, rk.k.rms_norm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
++    var args = [_]?*anyopaque{ &px, &pw, &po, &pr, &pd, &peps };
++    try eng.hip.launchOn(rk.stream, rk.k.rms_norm, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+ }
+ 
+ pub fn layerNorm(eng: anytype, rk: anytype, x: u64, w: u64, b: u64, out: u64, dim: i32, eps: f32) !void {
++    return layerNormRows(eng, rk, x, w, b, out, 1, dim, eps);
++}
++
++pub fn layerNormRows(eng: anytype, rk: anytype, x: u64, w: u64, b: u64, out: u64, rows: i32, dim: i32, eps: f32) !void {
+     var px = x;
+     var pw = w;
+     var pb = b;
+     var po = out;
+-    var rows: i32 = 1;
++    var pr = rows;
+     var pd = dim;
+     var peps = eps;
+     const blk: u32 = if (dim <= 128) 128 else 256;
+-    var args = [_]?*anyopaque{ &px, &pw, &pb, &po, &rows, &pd, &peps };
+-    try eng.hip.launchOn(rk.stream, rk.k.layer_norm, .{ 1, 1, 1 }, .{ blk, 1, 1 }, 2 * blk * 4, &args);
++    var args = [_]?*anyopaque{ &px, &pw, &pb, &po, &pr, &pd, &peps };
++    try eng.hip.launchOn(rk.stream, rk.k.layer_norm, .{ @intCast(rows), 1, 1 }, .{ blk, 1, 1 }, 2 * blk * 4, &args);
+ }
+ 
+ pub fn conv1dSilu(eng: anytype, rk: anytype, x: u64, state: u64, w: u64, out: u64, C: i32) !void {
+@@ -135,6 +178,17 @@ pub fn conv1dSilu(eng: anytype, rk: anytype, x: u64, state: u64, w: u64, out: u6
+     try eng.hip.launchOn(rk.stream, rk.k.gdp_conv1d_silu, .{ @intCast(@divTrunc(C + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
++pub fn conv1dSiluRows(eng: anytype, rk: anytype, x: u64, state: u64, w: u64, out: u64, rows: i32, C: i32) !void {
++    var px = x;
++    var ps = state;
++    var pw = w;
++    var po = out;
++    var pr = rows;
++    var pc = C;
++    var args = [_]?*anyopaque{ &px, &ps, &pw, &po, &pr, &pc };
++    try eng.hip.launchOn(rk.stream, rk.k.gdp_conv1d_silu_rows, .{ @intCast(@divTrunc(C + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++}
++
+ pub fn clampedRelu2(eng: anytype, rk: anytype, x: u64, out: u64, n: i64) !void {
+     var px = x;
+     var po = out;
+diff --git a/zig/src/families/mistral5/hip_prefill.zig b/zig/src/families/mistral5/hip_prefill.zig
+new file mode 100644
+index 00000000..482baa8c
+--- /dev/null
++++ b/zig/src/families/mistral5/hip_prefill.zig
+@@ -0,0 +1,533 @@
++//! Mistral 5 HIP batched prompt prefill (M <= 32): activates gfx1201 exl3_int8 WMMA + 32x fewer TP2 AllReduces.
++const std = @import("std");
++const config_mod = @import("config.zig");
++const kv_nvme = @import("kv_nvme.zig");
++const types = @import("hip_types.zig");
++const hip_ops = @import("hip_ops.zig");
++const cuda_types = @import("cuda_types.zig");
++
++/// Runs one chunk of `1..32` prompt tokens across all TP ranks using batched EXL3 WMMA and GDP-3 chunking.
++pub fn forwardPrefillChunk(
++    eng: anytype,
++    slot: usize,
++    token_ids: []const u32,
++    start_pos: u32,
++    vision_bf16_rows: ?[]const u8,
++    vision_row_map: ?[]const i32,
++    compute_logits: bool,
++    temperature: f32,
++    top_p: f32,
++    min_p: f32,
++    rng: ?*std.Random.DefaultPrng,
++) !u32 {
++    if (token_ids.len == 0) return error.EmptyPrefillChunk;
++    const rows: i32 = @intCast(token_ids.len);
++    const dim: i32 = @intCast(eng.cfg.dim);
++    const nres: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
++    const has_vis = (vision_bf16_rows != null and vision_row_map != null and vision_bf16_rows.?.len > 0);
++
++    var ids_i32: [32]i32 = undefined;
++    for (token_ids, 0..) |t, i| ids_i32[i] = @intCast(t);
++
++    for (eng.ranks) |*rk| {
++        try eng.hip.setDevice(rk.device_id);
++        try eng.hip.htodAsync(rk.prefill_token_ids, std.mem.sliceAsBytes(ids_i32[0..token_ids.len]), rk.stream);
++        if (has_vis) {
++            try eng.hip.htodAsync(rk.prefill_vis_map, std.mem.sliceAsBytes(vision_row_map.?[0..token_ids.len]), rk.stream);
++            try eng.hip.htodAsync(rk.prefill_vis_embeds, vision_bf16_rows.?, rk.stream);
++        }
++        var ptids = rk.prefill_token_ids;
++        var pvemb: u64 = if (has_vis) rk.prefill_vis_embeds else 0;
++        var pvmap: u64 = if (has_vis) rk.prefill_vis_map else 0;
++        var pst = rk.streams;
++        var pr = rows;
++        var pnres = nres;
++        var pd = dim;
++        const grid = .{ @as(u32, @intCast(rows)), (eng.cfg.dim + 255) / 256, 1 };
++        if (rk.tok_embed_i8w32 != 0 and rk.tok_embed_i8w32_scales != 0) {
++            var pqw = rk.tok_embed_i8w32;
++            var psc = rk.tok_embed_i8w32_scales;
++            var args = [_]?*anyopaque{ &pqw, &psc, &ptids, &pvemb, &pvmap, &pst, &pr, &pnres, &pd };
++            try eng.hip.launchOn(rk.stream, rk.k.embed_init_i8w32_rows, grid, .{ 256, 1, 1 }, 0, &args);
++        } else if (rk.tok_embed_qweight != 0 and rk.tok_embed_scale != 0) {
++            var pqw = rk.tok_embed_qweight;
++            var psc = rk.tok_embed_scale;
++            var args = [_]?*anyopaque{ &pqw, &psc, &ptids, &pvemb, &pvmap, &pst, &pr, &pnres, &pd };
++            try eng.hip.launchOn(rk.stream, rk.k.embed_init_q8_rows, grid, .{ 256, 1, 1 }, 0, &args);
++        } else {
++            var pemb = rk.tok_embeddings;
++            var args = [_]?*anyopaque{ &pemb, &ptids, &pvemb, &pvmap, &pst, &pr, &pnres, &pd };
++            try eng.hip.launchOn(rk.stream, rk.k.embed_init_rows, grid, .{ 256, 1, 1 }, 0, &args);
++        }
++    }
++
++    for (0..eng.cfg.layers.len) |li| {
++        const spec = eng.cfg.layers[li];
++        if (spec.ffn == .moe) {
++            for (eng.ranks) |*rk| {
++                try eng.hip.setDevice(rk.device_id);
++                const l = &rk.layers[li];
++                try hip_ops.wideReadNormRows(eng, rk, rk.streams, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, rk.shortcut_buf, rows);
++            }
++        }
++        if (spec.mixer) |mixer| {
++            for (eng.ranks) |*rk| {
++                try eng.hip.setDevice(rk.device_id);
++                const l = &rk.layers[li];
++                try hip_ops.wideReadNormRows(eng, rk, rk.streams, l.attn_conn.read_logit, l.attn_norm, rk.norm_buf, rows);
++                switch (mixer) {
++                    .gdp => try runGdpPrefillRank(eng, rk, l, &rk.slots[slot], rows, dim),
++                    .sparse_mqa => try runMqaPrefillRank(
++                        eng,
++                        rk,
++                        &l.mqa,
++                        &rk.slots[slot].mqa_caches[l.mqa_state_idx],
++                        slot,
++                        l.mqa_state_idx,
++                        start_pos,
++                        rows,
++                        spec.has_indexer,
++                        spec.use_sparse,
++                        dim,
++                    ),
++                    else => {},
++                }
++            }
++            if (eng.world > 1) try eng.allReduceBf16(rows * dim, .mixer_out);
++            for (eng.ranks) |*rk| {
++                try eng.hip.setDevice(rk.device_id);
++                try hip_ops.wideWriteRows(eng, rk, rk.mixer_out, rk.layers[li].attn_conn, rows);
++            }
++        }
++        if (spec.ffn) |ffn| {
++            for (eng.ranks) |*rk| {
++                try eng.hip.setDevice(rk.device_id);
++                const l = &rk.layers[li];
++                try hip_ops.wideReadNormRows(eng, rk, rk.streams, l.ffn_conn.read_logit, l.ffn_norm, rk.ffn_in, rows);
++                switch (ffn) {
++                    .dense_ffn => {
++                        const inter: i32 = @intCast(rk.dims.dense_hidden);
++                        try hip_ops.gemvLinearRows(eng, rk, l.dense_ffn.w1, rk.ffn_in, rk.dense_inter, rows, inter, dim, false);
++                        try hip_ops.clampedRelu2(eng, rk, rk.dense_inter, rk.dense_inter, @as(i64, rows) * inter);
++                        try hip_ops.gemvLinearRows(eng, rk, l.dense_ffn.w2, rk.dense_inter, rk.ffn_out, rows, dim, inter, false);
++                    },
++                    .moe => try runMoePrefillPhase1(eng, rk, &l.moe, rk.shortcut_buf, rk.ffn_in, rows, dim),
++                    else => {},
++                }
++            }
++            if (ffn == .dense_ffn) {
++                if (eng.world > 1) try eng.allReduceBf16(rows * dim, .ffn_out);
++            } else if (ffn == .moe) {
++                try finishMoePrefill(eng, li, rows, dim);
++            }
++            for (eng.ranks) |*rk| {
++                try eng.hip.setDevice(rk.device_id);
++                try hip_ops.wideWriteRows(eng, rk, rk.ffn_out, rk.layers[li].ffn_conn, rows);
++            }
++        }
++    }
++
++    if (!compute_logits) return 0;
++    const last_stream_off: u64 = @as(u64, @intCast(rows - 1)) * @as(u64, eng.cfg.wide_residual.num_residuals) * @as(u64, eng.cfg.dim) * 4;
++    for (eng.ranks) |*rk| {
++        try eng.hip.setDevice(rk.device_id);
++        try hip_ops.wideReadNormRows(eng, rk, rk.streams + last_stream_off, rk.readout_logit, rk.final_norm, rk.norm_buf, 1);
++        const v_sh: i32 = @intCast(rk.dims.vocab_shard);
++        try hip_ops.gemvLinear(eng, rk, rk.lm_head, rk.norm_buf, rk.logits_f32_buf, v_sh, dim, true);
++        var pl = rk.logits_f32_buf;
++        var pv_out = rk.argmax_val_buf;
++        var pi_out = rk.argmax_buf;
++        var pv = v_sh;
++        var poff: i32 = @intCast(rk.dims.vocab_start);
++        var args = [_]?*anyopaque{ &pl, &pv_out, &pi_out, &pv, &poff };
++        try eng.hip.launchOn(rk.stream, rk.k.argmax_f32_pair, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++    if (temperature <= 0.0 or rng == null) return eng.readDistributedArgmax();
++
++    const raw = try eng.a.alloc(f32, eng.cfg.vocab_size);
++    defer eng.a.free(raw);
++    for (eng.ranks) |*rk| {
++        try eng.hip.setDevice(rk.device_id);
++        const s0: usize = rk.dims.vocab_start;
++        const sn: usize = rk.dims.vocab_shard;
++        try eng.hip.dtohAsync(std.mem.sliceAsBytes(raw[s0 .. s0 + sn]), rk.logits_f32_buf, rk.stream);
++        try eng.hip.syncStream(rk.stream);
++    }
++    return cuda_types.sampleF32Logits(raw, temperature, top_p, min_p, rng.?);
++}
++
++fn runGdpPrefillRank(eng: anytype, rk: anytype, l: *const types.LayerWeights, sl: *const types.RankSlot, rows: i32, dim: i32) !void {
++    const g = &l.gdp;
++    const st = &sl.gdp_states[l.gdp_state_idx];
++    const nh: i32 = @intCast(rk.dims.gdp_heads);
++    const q_dim: i32 = nh * @as(i32, @intCast(eng.cfg.gdp.qk_head_dim));
++    const k_dim: i32 = q_dim * @as(i32, @intCast(eng.cfg.gdp.num_householder));
++    const v_dim: i32 = nh * @as(i32, @intCast(eng.cfg.gdp.v_head_dim * eng.cfg.gdp.num_householder));
++    const o_dim: i32 = nh * @as(i32, @intCast(eng.cfg.gdp.v_head_dim));
++    const nb: i32 = nh * @as(i32, @intCast(eng.cfg.gdp.num_householder));
++
++    try hip_ops.gemvLinearRows(eng, rk, g.wq, rk.norm_buf, rk.gdp_q, rows, q_dim, dim, false);
++    try hip_ops.gemvLinearRows(eng, rk, g.wk, rk.norm_buf, rk.gdp_k, rows, k_dim, dim, false);
++    try hip_ops.gemvLinearRows(eng, rk, g.wv, rk.norm_buf, rk.gdp_v, rows, v_dim, dim, false);
++    try hip_ops.gemvLinearRows(eng, rk, g.wo_gate, rk.norm_buf, rk.gdp_gate, rows, o_dim, dim, false);
++    try hip_ops.gemvBf16Rows(eng, rk, g.w_decay, rk.norm_buf, rk.gdp_decay_logit, rows, nh, dim, false);
++    try hip_ops.gemvBf16Rows(eng, rk, g.w_beta, rk.norm_buf, rk.gdp_beta_logit, rows, nb, dim, false);
++    try hip_ops.conv1dSiluRows(eng, rk, rk.gdp_q, st.q_conv, g.q_conv1d, rk.gdp_q_c, rows, q_dim);
++    try hip_ops.conv1dSiluRows(eng, rk, rk.gdp_k, st.k_conv, g.k_conv1d, rk.gdp_k_c, rows, k_dim);
++    try hip_ops.conv1dSiluRows(eng, rk, rk.gdp_v, st.v_conv, g.v_conv1d, rk.gdp_v_c, rows, v_dim);
++    {
++        var pd = rk.gdp_decay_logit;
++        var pa = g.a_log;
++        var pb = g.dt_bias;
++        var pg = rk.gdp_g;
++        var pr = rows;
++        var pnh = nh;
++        var lb: f32 = eng.cfg.gdp.effectiveLowerBound();
++        var args = [_]?*anyopaque{ &pd, &pa, &pb, &pg, &pr, &pnh, &lb };
++        const tot: u32 = @intCast(rows * nh);
++        try eng.hip.launchOn(rk.stream, rk.k.gdp_log_decay, .{ (tot + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++    }
++    {
++        var ps = st.s_mat;
++        var psnap: u64 = 0;
++        var pq = rk.gdp_q_c;
++        var pk = rk.gdp_k_c;
++        var pv = rk.gdp_v_c;
++        var pg = rk.gdp_g;
++        var pbl = rk.gdp_beta_logit;
++        var po = rk.gdp_out;
++        var pr = rows;
++        var pnh = nh;
++        var pqk: i32 = @intCast(eng.cfg.gdp.qk_head_dim);
++        var pvd: i32 = @intCast(eng.cfg.gdp.v_head_dim);
++        var phh: i32 = @intCast(eng.cfg.gdp.num_householder);
++        var args = [_]?*anyopaque{ &ps, &psnap, &pq, &pk, &pv, &pg, &pbl, &po, &pr, &pnh, &pqk, &pvd, &phh };
++        try eng.hip.launchOn(rk.stream, rk.k.gdp_prefill_chunk, .{ @intCast(nh), 1, 1 }, .{ eng.cfg.gdp.v_head_dim, 1, 1 }, 0, &args);
++    }
++    {
++        var px = rk.gdp_out;
++        var pgate = rk.gdp_gate;
++        var pw = g.o_norm;
++        var po = rk.gdp_norm_out;
++        var pr = rows;
++        var png = nh;
++        var pgs: i32 = @intCast(eng.cfg.gdp.v_head_dim);
++        var peps: f32 = eng.cfg.norm_eps;
++        var args = [_]?*anyopaque{ &px, &pgate, &pw, &po, &pr, &png, &pgs, &peps };
++        try eng.hip.launchOn(rk.stream, rk.k.gdp_gated_rms_norm, .{ @intCast(rows * nh), 1, 1 }, .{ eng.cfg.gdp.v_head_dim, 1, 1 }, 0, &args);
++    }
++    try hip_ops.gemvLinearRows(eng, rk, g.wo, rk.gdp_norm_out, rk.mixer_out, rows, dim, o_dim, false);
++}
++
++fn runMqaPrefillRank(
++    eng: anytype,
++    rk: anytype,
++    m: *const types.SparseMqaWeights,
++    mc: *const types.MqaCache,
++    slot: usize,
++    mqa_layer_idx: usize,
++    start_pos: u32,
++    rows: i32,
++    has_indexer: bool,
++    use_sparse: bool,
++    dim: i32,
++) !void {
++    const q_total: i32 = @intCast(rk.dims.mqa_heads * eng.cfg.head_dim);
++    const hd: i32 = @intCast(eng.cfg.head_dim);
++    const idx_h: i32 = @intCast(eng.cfg.dsa.n_heads);
++    const idx_d: i32 = @intCast(eng.cfg.dsa.head_dim);
++    const is_tiered = (eng.policy.kv_mode != .device);
++
++    try hip_ops.gemvLinearRows(eng, rk, m.wq, rk.norm_buf, rk.mqa_q, rows, q_total, dim, false);
++    try hip_ops.gemvLinearRows(eng, rk, m.wk, rk.norm_buf, rk.mqa_k, rows, hd, dim, false);
++    try hip_ops.gemvLinearRows(eng, rk, m.wv, rk.norm_buf, rk.mqa_v, rows, hd, dim, false);
++    if (has_indexer) {
++        try hip_ops.gemvBf16Rows(eng, rk, m.idx_wk, rk.norm_buf, rk.idx_k_raw, rows, idx_d, dim, false);
++        try hip_ops.layerNormRows(eng, rk, rk.idx_k_raw, m.idx_k_norm_w, m.idx_k_norm_b, rk.idx_k, rows, idx_d, eng.cfg.dsa.norm_eps);
++        try hip_ops.layerNormRows(eng, rk, rk.norm_buf, m.idx_q_norm_w, m.idx_q_norm_b, rk.idx_q_norm, rows, dim, eng.cfg.dsa.norm_eps);
++        try hip_ops.gemvLinearRows(eng, rk, m.idx_wq_b, rk.idx_q_norm, rk.idx_q, rows, idx_h * idx_d, dim, false);
++        try hip_ops.gemvBf16Rows(eng, rk, m.idx_weights_proj, rk.norm_buf, rk.idx_weights, rows, idx_h, dim, true);
++    }
++
++    if (is_tiered) {
++        const rows_u: usize = @intCast(rows);
++        const hd_u: usize = eng.cfg.head_dim;
++        for (0..rows_u) |r| {
++            var pk = rk.mqa_k + r * hd_u * 2;
++            var pv = rk.mqa_v + r * hd_u * 2;
++            var pki: u64 = if (has_indexer) rk.idx_k + r * @as(usize, eng.cfg.dsa.head_dim) * 2 else 0;
++            var pkc = mc.k_cache;
++            var pks = mc.k_scale;
++            var pvc = mc.v_cache;
++            var pvs = mc.v_scale;
++            var pkic: u64 = if (has_indexer) mc.k_idx_cache else 0;
++            var pkis: u64 = if (has_indexer) mc.k_idx_scale else 0;
++            var gpos: i32 = @intCast(start_pos + @as(u32, @intCast(r)));
++            var boff: i32 = @intCast(r);
++            var phd = hd;
++            var pid = idx_d;
++            var args = [_]?*anyopaque{ &pk, &pv, &pki, &pkc, &pks, &pvc, &pvs, &pkic, &pkis, &gpos, &boff, &phd, &pid };
++            try eng.hip.launchOn(rk.stream, rk.k.kv_write_block_fp8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        }
++        if (rk.dims.rank == 0) {
++            var kb: [32 * 256]u8 = undefined;
++            var vb: [32 * 256]u8 = undefined;
++            var ks: [32]f32 = undefined;
++            var vs: [32]f32 = undefined;
++            try eng.hip.dtohAsync(kb[0 .. rows_u * hd_u], mc.k_cache, rk.stream);
++            try eng.hip.dtohAsync(std.mem.sliceAsBytes(ks[0..rows_u]), mc.k_scale, rk.stream);
++            try eng.hip.dtohAsync(vb[0 .. rows_u * hd_u], mc.v_cache, rk.stream);
++            try eng.hip.dtohAsync(std.mem.sliceAsBytes(vs[0..rows_u]), mc.v_scale, rk.stream);
++            try eng.hip.syncStream(rk.stream);
++            for (0..rows_u) |r| {
++                const pos_r: u32 = start_pos + @as(u32, @intCast(r));
++                try eng.kv_stores[slot].putToken(mqa_layer_idx, pos_r, kb[r * hd_u .. (r + 1) * hd_u], ks[r], vb[r * hd_u .. (r + 1) * hd_u], vs[r]);
++            }
++        }
++    } else {
++        var pk = rk.mqa_k;
++        var pv = rk.mqa_v;
++        var pki: u64 = if (has_indexer) rk.idx_k else 0;
++        var pkc = mc.k_cache;
++        var pks = mc.k_scale;
++        var pvc = mc.v_cache;
++        var pvs = mc.v_scale;
++        var pkic: u64 = if (has_indexer) mc.k_idx_cache else 0;
++        var pkis: u64 = if (has_indexer) mc.k_idx_scale else 0;
++        var spos: i32 = @intCast(start_pos);
++        var pr = rows;
++        var phd = hd;
++        var pid = idx_d;
++        var args = [_]?*anyopaque{ &pk, &pv, &pki, &pkc, &pks, &pvc, &pvs, &pkic, &pkis, &spos, &pr, &phd, &pid };
++        try eng.hip.launchOn(rk.stream, rk.k.kv_write_fp8_rows, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++
++    if (has_indexer and use_sparse) {
++        var pqi = rk.idx_q;
++        var pw = rk.idx_weights;
++        var pkic = mc.k_idx_cache;
++        var pkis = mc.k_idx_scale;
++        var pscr = rk.idx_scores;
++        var ptopk = rk.topk_indices_buf;
++        var pmeta = rk.d_step_meta;
++        var spos: i32 = @intCast(start_pos);
++        var pr = rows;
++        var sstride: i32 = @intCast(eng.max_seq);
++        var pih = idx_h;
++        var pid = idx_d;
++        var ptk: i32 = @intCast(eng.cfg.dsa.topk);
++        var ind: i32 = 0;
++        var args = [_]?*anyopaque{ &pqi, &pw, &pkic, &pkis, &pscr, &ptopk, &pmeta, &spos, &pr, &sstride, &pih, &pid, &ptk, &ind };
++        try eng.hip.launchOn(rk.stream, rk.k.dsa_indexer_topk, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++
++    const pscale_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.cfg.head_dim)));
++    if (is_tiered) {
++        const rows_u: usize = @intCast(rows);
++        const topk_u: usize = eng.cfg.dsa.topk;
++        const hd_u: usize = eng.cfg.head_dim;
++        for (0..rows_u) |r| {
++            const seq_len: usize = @as(usize, start_pos) + r + 1;
++            if (has_indexer and use_sparse and seq_len > topk_u) {
++                try eng.hip.dtohAsync(std.mem.sliceAsBytes(eng.host_topk_buf), rk.topk_indices_buf + r * topk_u * 4, rk.stream);
++                try eng.hip.syncStream(rk.stream);
++            } else {
++                const n_act = @min(seq_len, topk_u);
++                const s0 = seq_len - n_act;
++                for (0..topk_u) |i| eng.host_topk_buf[i] = if (i < n_act) @intCast(s0 + i) else -1;
++            }
++            const n_act = try eng.kv_stores[slot].gatherPositions(mqa_layer_idx, eng.host_topk_buf, eng.host_gather_k, eng.host_gather_ks, eng.host_gather_v, eng.host_gather_vs);
++            try eng.hip.htodAsync(mc.compact_k, eng.host_gather_k[0 .. n_act * hd_u], rk.stream);
++            try eng.hip.htodAsync(mc.compact_ks, std.mem.sliceAsBytes(eng.host_gather_ks[0..n_act]), rk.stream);
++            try eng.hip.htodAsync(mc.compact_v, eng.host_gather_v[0 .. n_act * hd_u], rk.stream);
++            try eng.hip.htodAsync(mc.compact_vs, std.mem.sliceAsBytes(eng.host_gather_vs[0..n_act]), rk.stream);
++            var pq = rk.mqa_q + r * @as(usize, @intCast(q_total)) * 2;
++            var pkc = mc.compact_k;
++            var pks = mc.compact_ks;
++            var pvc = mc.compact_v;
++            var pvs = mc.compact_vs;
++            var po = rk.mqa_out + r * @as(usize, @intCast(q_total)) * 2;
++            var pnact: i32 = @intCast(n_act);
++            var pnh: i32 = @intCast(rk.dims.mqa_heads);
++            var phd = hd;
++            var pscale = pscale_val;
++            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &pnact, &pnh, &phd, &pscale };
++            try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_decode_compact_fp8, .{ rk.dims.mqa_heads, 1, 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
++            try eng.hip.syncStream(rk.stream);
++        }
++    } else {
++        var pq = rk.mqa_q;
++        var pkc = mc.k_cache;
++        var pks = mc.k_scale;
++        var pvc = mc.v_cache;
++        var pvs = mc.v_scale;
++        var ptopk: u64 = if (use_sparse) rk.topk_indices_buf else 0;
++        var po = rk.mqa_out;
++        var spos: i32 = @intCast(start_pos);
++        var pr = rows;
++        var pnh: i32 = @intCast(rk.dims.mqa_heads);
++        var phd = hd;
++        var ptk: i32 = @intCast(eng.cfg.dsa.topk);
++        var pscale = pscale_val;
++        var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &ptopk, &po, &spos, &pr, &pnh, &phd, &ptk, &pscale };
++        try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_prefill_fp8_rows, .{ rk.dims.mqa_heads, @intCast(rows), 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
++    }
++    try hip_ops.gemvLinearRows(eng, rk, m.wo, rk.mqa_out, rk.mixer_out, rows, dim, q_total, false);
++}
++
++fn runMoePrefillPhase1(eng: anytype, rk: anytype, m: *const types.MoeWeights, route_in: u64, shared_in: u64, rows: i32, dim: i32) !void {
++    const E: i32 = @intCast(eng.cfg.moe.num_experts);
++    const topk: i32 = @intCast(eng.cfg.moe.num_experts_per_tok);
++    const hidden_e: i32 = @intCast(eng.cfg.moe.expert_hidden_dim);
++    const shared_h: i32 = @intCast(rk.dims.shared_hidden);
++    const latent: i32 = @intCast(eng.cfg.moe.expert_latent_dim);
++
++    try hip_ops.gemvLinearRows(eng, rk, m.shared_w1, shared_in, rk.dense_inter, rows, shared_h, dim, false);
++    try hip_ops.clampedRelu2(eng, rk, rk.dense_inter, rk.dense_inter, @as(i64, rows) * shared_h);
++    try hip_ops.gemvLinearRows(eng, rk, m.shared_w2, rk.dense_inter, rk.shared_out, rows, dim, shared_h, false);
++    try hip_ops.gemvBf16Rows(eng, rk, m.gate, route_in, rk.router_logits, rows, E, dim, true);
++    {
++        var pl = rk.router_logits;
++        var pb = m.router_biases;
++        var pids = rk.top_ids;
++        var pwts = rk.top_weights;
++        var pr = rows;
++        var pe = E;
++        var pk = topk;
++        var psc: f32 = eng.cfg.moe.routed_scale;
++        var bol: i32 = if (eng.cfg.moe.router_bias_space == .logit) 1 else 0;
++        var args = [_]?*anyopaque{ &pl, &pb, &pids, &pwts, &pr, &pe, &pk, &psc, &bol };
++        try eng.hip.launchOn(rk.stream, rk.k.router_topk, .{ @intCast(rows), 1, 1 }, .{ 32, 1, 1 }, 0, &args);
++    }
++    try hip_ops.gemvLinearRows(eng, rk, m.down_proj, route_in, rk.latent_in, rows, latent, dim, false);
++
++    if (eng.expert_format == .exl3_tiered) {
++        const t = &m.exl3;
++        var pr = rows;
++        var ptk = topk;
++        {
++            var px = rk.latent_in;
++            var pids = rk.top_ids;
++            var psuh = t.w1_suh;
++            var prot = rk.exl3_rot_in;
++            var pk = latent;
++            var args = [_]?*anyopaque{ &px, &pids, &psuh, &prot, &pr, &ptk, &pk };
++            try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_rot_in, .{ @intCast(rows * topk), @intCast(@divTrunc(latent, 128)), 1 }, .{ 128, 1, 1 }, 0, &args);
++        }
++        {
++            var px = rk.exl3_rot_in;
++            var pptrs = t.w1_trellis_ptrs;
++            var pk2 = t.w1_k2;
++            var psvh = t.w1_svh;
++            var pids = rk.top_ids;
++            var po = rk.moe_inter;
++            var pn = hidden_e;
++            var pk = latent;
++            var psc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
++            var pinv: f32 = 1.0 / psc;
++            var args = [_]?*anyopaque{ &px, &pptrs, &pk2, &psvh, &pids, &po, &pr, &ptk, &pn, &pk, &psc, &pinv };
++            const fn_w1 = if (t.w1_mul24) rk.k.exl3_mul24_moe_w1_relu2 else rk.k.exl3_moe_w1_relu2;
++            try eng.hip.launchOn(rk.stream, fn_w1, .{ @intCast(@divTrunc(hidden_e + 127, 128)), @intCast(rows * topk), 1 }, .{ 128, 1, 1 }, 0, &args);
++        }
++        {
++            var px = rk.moe_inter;
++            var prot = rk.exl3_inter_rot;
++            var pptrs = t.w2_trellis_ptrs;
++            var pk2 = t.w2_k2;
++            var psuh = t.w2_suh;
++            var psvh = t.w2_svh;
++            var pids = rk.top_ids;
++            var pwts = rk.top_weights;
++            var po = rk.latent_out;
++            var pn = latent;
++            var pk = hidden_e;
++            var args = [_]?*anyopaque{ &px, &prot, &pptrs, &pk2, &psuh, &psvh, &pids, &pwts, &po, &pr, &ptk, &pn, &pk };
++            const fn_w2 = if (t.w2_mul24) rk.k.exl3_mul24_moe_w2_accum else rk.k.exl3_moe_w2_accum;
++            try eng.hip.launchOn(rk.stream, fn_w2, .{ @intCast(@divTrunc(latent + 127, 128)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &args);
++        }
++    } else {
++        var pr = rows;
++        var ptk = topk;
++        {
++            var px = rk.latent_in;
++            var pc = m.w1_codes;
++            var ps = m.w1_scales;
++            var pids = rk.top_ids;
++            var pmap = m.local_expert_map;
++            var po = rk.moe_inter;
++            var pn = hidden_e;
++            var pk = latent;
++            var psc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
++            var pinv: f32 = 1.0 / psc;
++            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pmap, &po, &pr, &ptk, &pn, &pk, &psc, &pinv };
++            try eng.hip.launchOn(rk.stream, rk.k.mxfp4_moe_w1_relu2, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(rows * topk), 1 }, .{ 128, 1, 1 }, 0, &args);
++        }
++        {
++            var px = rk.moe_inter;
++            var pc = m.w2_codes;
++            var ps = m.w2_scales;
++            var pids = rk.top_ids;
++            var pmap = m.local_expert_map;
++            var pwts = rk.top_weights;
++            var po = rk.latent_out;
++            var pn = latent;
++            var pk = hidden_e;
++            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pmap, &pwts, &po, &pr, &ptk, &pn, &pk };
++            try eng.hip.launchOn(rk.stream, rk.k.mxfp4_moe_w2_accum, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &args);
++        }
++    }
++}
++
++fn finishMoePrefill(eng: anytype, li: usize, rows: i32, dim: i32) !void {
++    const latent: i32 = @intCast(eng.cfg.moe.expert_latent_dim);
++    if (eng.world > 1) try eng.allReduceBf16(rows * latent, .latent_out);
++    for (eng.ranks) |*rk| {
++        try eng.hip.setDevice(rk.device_id);
++        const m = &rk.layers[li].moe;
++        try hip_ops.rmsNormRows(eng, rk, rk.latent_out, m.expert_norm, rk.latent_norm, rows, latent);
++        if (eng.world == 1 or rk.dims.rank == 0) {
++            try hip_ops.gemvLinearRows(eng, rk, m.up_proj, rk.latent_norm, rk.routed_out, rows, dim, latent, false);
++            var pa = rk.shared_out;
++            var pb = rk.routed_out;
++            var po = rk.ffn_out;
++            var pn: i64 = @as(i64, rows) * dim;
++            var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
++            try eng.hip.launchOn(rk.stream, rk.k.add_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        } else {
++            try eng.hip.dtodAsync(rk.ffn_out, rk.shared_out, @as(usize, @intCast(rows * dim)) * 2, rk.stream);
++        }
++    }
++    if (eng.world > 1) try eng.allReduceBf16(rows * dim, .ffn_out);
++}
++
++test "hip_prefill: Kusuriya 3.25bpw (MUL24 + int8_w32) and Track 1 PACK_CONTRACT tensor targets resolve cleanly" {
++    const a = std.testing.allocator;
++    const cfg_json =
++        \\{"dim":3072,"n_layers":4,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,
++        \\"hybrid_layer_pattern":"M-*E","moe":{"num_experts":512,"expert_hidden_dim":4096,"expert_latent_dim":768,"router_bias_space":"score"},
++        \\"mtp":{"n_layers":1,"depth":3,"is_moe":true,"shortcut_moe":true}}
++    ;
++    var cfg = try config_mod.Config.parse(a, cfg_json);
++    defer cfg.deinit(a);
++
++    var mqa_moe = types.LayerWeights{ .spec = cfg.layers[2] };
++    try std.testing.expect(types.resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "routed_expert_up_proj.weight").? == .alloc_bf16_linear);
++    try std.testing.expect(types.resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "routed_expert_down_proj.weight").? == .alloc_bf16_linear);
++    try std.testing.expect(types.resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "attention.indexer.wq_b.weight").? == .alloc_bf16_linear);
++    const t_down_ex = types.resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "routed_expert_down_proj.trellis").?;
++    try std.testing.expect(t_down_ex == .exl3_linear and t_down_ex.exl3_linear.shard == .replicated);
++    const t_sw1_m = types.resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "shared_experts.w1.mul1").?;
++    try std.testing.expect(t_sw1_m == .exl3_linear and t_sw1_m.exl3_linear.kind == .mul1);
++    const t_e_m = types.resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "experts.0.w2.mul1").?;
++    try std.testing.expect(t_e_m == .exl3_expert and t_e_m.exl3_expert.is_w2 and t_e_m.exl3_expert.kind == .mul1);
++
++    var head: types.LinearWeight = .{};
++    const t_o_w = types.matchLinear(&head, "output.int8_w32", "output", .column_split).?;
++    const t_o_s = types.matchLinear(&head, "output.int8_w32_scales", "output", .column_split).?;
++    try std.testing.expect(t_o_w == .i8w32_linear and !t_o_w.i8w32_linear.is_scale and t_o_w.i8w32_linear.shard == .column_split);
++    try std.testing.expect(t_o_s == .i8w32_linear and t_o_s.i8w32_linear.is_scale and t_o_s.i8w32_linear.shard == .column_split);
++
++    var mtp = types.MtpWeights{ .enabled = true };
++    try std.testing.expect(types.resolveMtpTarget(&cfg, .exl3_tiered, &mtp, "mtp_layers.0.shortcut_moe_pre_norm.weight").? == .alloc_into);
++    try std.testing.expect(types.resolveMtpTarget(&cfg, .exl3_tiered, &mtp, "mtp_linear.mul1").? == .exl3_linear);
++}
+diff --git a/zig/src/families/mistral5/hip_server.zig b/zig/src/families/mistral5/hip_server.zig
+index b4307760..59144e32 100644
+--- a/zig/src/families/mistral5/hip_server.zig
++++ b/zig/src/families/mistral5/hip_server.zig
+@@ -288,19 +288,36 @@ fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPr
+     }
+     var pos: u32 = 0;
+     var next_tok: u32 = 0;
+-    for (in_ids, 0..) |tid, i| {
+-        const is_last = (i + 1 == in_ids.len);
+-        var vis_row: ?[]const u8 = null;
++    var chunk_vis_buf: std.ArrayList(u8) = .empty;
++    defer chunk_vis_buf.deinit(a);
++    while (pos < in_ids.len) {
++        const rem: usize = in_ids.len - pos;
++        const n: usize = @min(rem, engine_mod.prefill_chunk_max);
++        const is_last = (pos + n == in_ids.len);
++        var cmap: [engine_mod.prefill_chunk_max]i32 = @splat(-1);
++        chunk_vis_buf.clearRetainingCapacity();
+         if (vis_row_map) |rm| {
+-            if (rm[i] >= 0 and vis_batch != null) {
+-                const r_idx: usize = @intCast(rm[i]);
+-                vis_row = vis_batch.?.bf16_bytes[r_idx * row_bytes .. (r_idx + 1) * row_bytes];
++            if (vis_batch) |vb| {
++                for (0..n) |ci| {
++                    const r_raw = rm[pos + ci];
++                    if (r_raw >= 0) {
++                        const r_idx: usize = @intCast(r_raw);
++                        cmap[ci] = @intCast(chunk_vis_buf.items.len / row_bytes);
++                        try chunk_vis_buf.appendSlice(a, vb.bf16_bytes[r_idx * row_bytes .. (r_idx + 1) * row_bytes]);
++                    }
++                }
+             }
+         }
++        const v_rows: ?[]const u8 = if (chunk_vis_buf.items.len > 0) chunk_vis_buf.items else null;
++        const v_map: ?[]const i32 = if (chunk_vis_buf.items.len > 0) cmap[0..n] else null;
+         shared.gpu_mu.lockUncancelable(io);
+         defer shared.gpu_mu.unlock(io);
+-        next_tok = try eng.forwardTokenSlot(slot, tid, pos, vis_row, is_last, temperature, top_p, min_p, rng);
+-        pos += 1;
++        if (n == 1) {
++            next_tok = try eng.forwardTokenSlot(slot, in_ids[pos], pos, v_rows, is_last, temperature, top_p, min_p, rng);
++        } else {
++            next_tok = try eng.forwardPrefillChunk(slot, in_ids[pos .. pos + n], pos, v_rows, v_map, is_last, temperature, top_p, min_p, rng);
++        }
++        pos += @intCast(n);
+     }
+ 
+     if (stream) try http.sendSseHeaders(fd);
+diff --git a/zig/src/families/mistral5/hip_steps.zig b/zig/src/families/mistral5/hip_steps.zig
+index 602601cc..b53a303d 100644
+--- a/zig/src/families/mistral5/hip_steps.zig
++++ b/zig/src/families/mistral5/hip_steps.zig
+@@ -11,7 +11,17 @@ pub fn runStep(eng: anytype, slot: usize, pos: u32, compute_logits: bool) !void
+ 
+     for (eng.ranks) |*rk| {
+         try eng.hip.setDevice(rk.device_id);
+-        if (rk.tok_embed_qweight != 0 and rk.tok_embed_scale != 0) {
++        if (rk.tok_embed_i8w32 != 0 and rk.tok_embed_i8w32_scales != 0) {
++            var pqw = rk.tok_embed_i8w32;
++            var psc = rk.tok_embed_i8w32_scales;
++            var pvis = rk.vision_override;
++            var pst = rk.streams;
++            var pmeta = rk.d_step_meta;
++            var pnres = nres;
++            var pd = dim;
++            var args = [_]?*anyopaque{ &pqw, &psc, &pvis, &pst, &pmeta, &pnres, &pd };
++            try eng.hip.launchOn(rk.stream, rk.k.embed_init_i8w32_indirect, .{ (eng.cfg.dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        } else if (rk.tok_embed_qweight != 0 and rk.tok_embed_scale != 0) {
+             var pqw = rk.tok_embed_qweight;
+             var psc = rk.tok_embed_scale;
+             var pvis = rk.vision_override;
+@@ -442,7 +452,8 @@ fn runExl3Experts(eng: anytype, rk: anytype, m: *const types.MoeWeights, topk: i
+         var psc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
+         var pinv: f32 = 1.0 / psc;
+         var args = [_]?*anyopaque{ &px, &pptrs, &pk2, &psvh, &pids, &po, &rows, &ptk, &pn, &pk, &psc, &pinv };
+-        try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_w1_relu2, .{ @intCast(@divTrunc(hidden_e + 127, 128)), @intCast(topk), 1 }, .{ 128, 1, 1 }, 0, &args);
++        const fn_w1 = if (t.w1_mul24) rk.k.exl3_mul24_moe_w1_relu2 else rk.k.exl3_moe_w1_relu2;
++        try eng.hip.launchOn(rk.stream, fn_w1, .{ @intCast(@divTrunc(hidden_e + 127, 128)), @intCast(topk), 1 }, .{ 128, 1, 1 }, 0, &args);
+     }
+     {
+         var px = rk.moe_inter;
+@@ -457,6 +468,7 @@ fn runExl3Experts(eng: anytype, rk: anytype, m: *const types.MoeWeights, topk: i
+         var pn = latent;
+         var pk = hidden_e;
+         var args = [_]?*anyopaque{ &px, &prot, &pptrs, &pk2, &psuh, &psvh, &pids, &pwts, &po, &rows, &ptk, &pn, &pk };
+-        try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_w2_accum, .{ @intCast(@divTrunc(latent + 127, 128)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++        const fn_w2 = if (t.w2_mul24) rk.k.exl3_mul24_moe_w2_accum else rk.k.exl3_moe_w2_accum;
++        try eng.hip.launchOn(rk.stream, fn_w2, .{ @intCast(@divTrunc(latent + 127, 128)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+     }
+ }
+diff --git a/zig/src/families/mistral5/hip_types.zig b/zig/src/families/mistral5/hip_types.zig
+index 05db378c..168dd733 100644
+--- a/zig/src/families/mistral5/hip_types.zig
++++ b/zig/src/families/mistral5/hip_types.zig
+@@ -71,10 +71,13 @@ pub const LinearWeight = struct {
+     w: u64 = 0,
+     scale: u64 = 0,
+     bf16_w: u64 = 0,
++    i8w32_w: u64 = 0,
++    i8w32_scales: u64 = 0,
+     exl3_trellis: u64 = 0,
+     exl3_suh: u64 = 0,
+     exl3_svh: u64 = 0,
+     exl3_k2: u8 = 0,
++    exl3_mul24: bool = false,
+     exl3_n_tiles: i32 = 0,
+ };
+ 
+@@ -87,6 +90,8 @@ pub const Exl3ExpertTable = struct {
+     w2_k2: u64 = 0,
+     w2_suh: u64 = 0,
+     w2_svh: u64 = 0,
++    w1_mul24: bool = false,
++    w2_mul24: bool = false,
+     host_w1_ptrs: []u64 = &.{},
+     host_w1_k2: []i32 = &.{},
+     host_w2_ptrs: []u64 = &.{},
+@@ -101,12 +106,16 @@ pub const HipKernels = struct {
+     mod_gdp: HipModule = null,
+     mod_mqa: HipModule = null,
+     mod_exl3: HipModule = null,
++    mod_exl3_mul24: HipModule = null,
+ 
+     embed_init_indirect: HipFunction = null,
+     embed_init_rows: HipFunction = null,
+     embed_init_q8_indirect: HipFunction = null,
+     embed_init_q8_rows: HipFunction = null,
+     embed_lookup_q8: HipFunction = null,
++    embed_init_i8w32_indirect: HipFunction = null,
++    embed_init_i8w32_rows: HipFunction = null,
++    embed_lookup_i8w32: HipFunction = null,
+     wide_read_rms_norm: HipFunction = null,
+     wide_write: HipFunction = null,
+     rms_norm: HipFunction = null,
+@@ -123,6 +132,8 @@ pub const HipKernels = struct {
+     fp8_gemv_f32out: HipFunction = null,
+     bf16_gemv: HipFunction = null,
+     bf16_gemv_f32out: HipFunction = null,
++    i8w32_gemv: HipFunction = null,
++    i8w32_gemv_f32out: HipFunction = null,
+     router_topk: HipFunction = null,
+     mxfp4_moe_w1_relu2: HipFunction = null,
+     mxfp4_moe_w2_accum: HipFunction = null,
+@@ -150,6 +161,10 @@ pub const HipKernels = struct {
+     exl3_moe_rot_in: HipFunction = null,
+     exl3_moe_w1_relu2: HipFunction = null,
+     exl3_moe_w2_accum: HipFunction = null,
++    exl3_mul24_dense_dot2: HipFunction = null,
++    exl3_mul24_dense_i8_wmma: HipFunction = null,
++    exl3_mul24_moe_w1_relu2: HipFunction = null,
++    exl3_mul24_moe_w2_accum: HipFunction = null,
+ 
+     pub fn loadFromDir(io: std.Io, a: std.mem.Allocator, h: *const Hip, dir: []const u8) !HipKernels {
+         var k: HipKernels = .{};
+@@ -161,6 +176,9 @@ pub const HipKernels = struct {
+         k.embed_init_q8_indirect = try h.getFn(k.mod_ops, "tf_ml5_embed_init_q8_indirect");
+         k.embed_init_q8_rows = try h.getFn(k.mod_ops, "tf_ml5_embed_init_q8_rows");
+         k.embed_lookup_q8 = try h.getFn(k.mod_ops, "tf_ml5_embed_lookup_q8");
++        k.embed_init_i8w32_indirect = try h.getFn(k.mod_ops, "tf_ml5_embed_init_i8w32_indirect");
++        k.embed_init_i8w32_rows = try h.getFn(k.mod_ops, "tf_ml5_embed_init_i8w32_rows");
++        k.embed_lookup_i8w32 = try h.getFn(k.mod_ops, "tf_ml5_embed_lookup_i8w32");
+         k.wide_read_rms_norm = try h.getFn(k.mod_ops, "tf_ml5_wide_read_rms_norm");
+         k.wide_write = try h.getFn(k.mod_ops, "tf_ml5_wide_write");
+         k.rms_norm = try h.getFn(k.mod_ops, "tf_ml5_rms_norm");
+@@ -178,6 +196,8 @@ pub const HipKernels = struct {
+         k.fp8_gemv_f32out = try h.getFn(k.mod_gemm, "tf_ml5_fp8_gemv_f32out");
+         k.bf16_gemv = try h.getFn(k.mod_gemm, "tf_ml5_bf16_gemv");
+         k.bf16_gemv_f32out = try h.getFn(k.mod_gemm, "tf_ml5_bf16_gemv_f32out");
++        k.i8w32_gemv = try h.getFn(k.mod_gemm, "tf_ml5_i8w32_gemv");
++        k.i8w32_gemv_f32out = try h.getFn(k.mod_gemm, "tf_ml5_i8w32_gemv_f32out");
+         k.router_topk = try h.getFn(k.mod_gemm, "tf_ml5_router_topk");
+         k.mxfp4_moe_w1_relu2 = try h.getFn(k.mod_gemm, "tf_ml5_mxfp4_moe_w1_relu2");
+         k.mxfp4_moe_w2_accum = try h.getFn(k.mod_gemm, "tf_ml5_mxfp4_moe_w2_accum");
+@@ -208,10 +228,17 @@ pub const HipKernels = struct {
+         k.exl3_moe_rot_in = try h.getFn(k.mod_exl3, "tf_ml5_exl3_moe_rot_in");
+         k.exl3_moe_w1_relu2 = try h.getFn(k.mod_exl3, "tf_ml5_exl3_moe_w1_relu2");
+         k.exl3_moe_w2_accum = try h.getFn(k.mod_exl3, "tf_ml5_exl3_moe_w2_accum");
++
++        k.mod_exl3_mul24 = try loadHsacoFile(io, a, h, dir, "mistral5_exl3_mul24.hsaco");
++        k.exl3_mul24_dense_dot2 = try h.getFn(k.mod_exl3_mul24, "tf_ml5_exl3_mul24_dense_dot2");
++        k.exl3_mul24_dense_i8_wmma = try h.getFn(k.mod_exl3_mul24, "tf_ml5_exl3_mul24_dense_i8_wmma");
++        k.exl3_mul24_moe_w1_relu2 = try h.getFn(k.mod_exl3_mul24, "tf_ml5_exl3_mul24_moe_w1_relu2");
++        k.exl3_mul24_moe_w2_accum = try h.getFn(k.mod_exl3_mul24, "tf_ml5_exl3_mul24_moe_w2_accum");
+         return k;
+     }
+ 
+     pub fn unload(self: *HipKernels, h: *const Hip) void {
++        if (self.mod_exl3_mul24 != null) _ = h.hipModuleUnload(self.mod_exl3_mul24);
+         if (self.mod_exl3 != null) _ = h.hipModuleUnload(self.mod_exl3);
+         if (self.mod_mqa != null) _ = h.hipModuleUnload(self.mod_mqa);
+         if (self.mod_gdp != null) _ = h.hipModuleUnload(self.mod_gdp);
+@@ -355,14 +382,20 @@ pub const LinearTarget = struct {
+ pub const Exl3LinearTarget = struct {
+     lin: *LinearWeight,
+     shard: tp_plan.ShardMode,
+-    kind: enum { trellis, suh, svh },
++    kind: enum { trellis, suh, svh, mul1 },
++};
++
++pub const I8W32LinearTarget = struct {
++    lin: *LinearWeight,
++    shard: tp_plan.ShardMode,
++    is_scale: bool,
+ };
+ 
+ pub const Exl3ExpertTarget = struct {
+     moe: *MoeWeights,
+     expert: usize,
+     is_w2: bool,
+-    kind: enum { trellis, suh, svh },
++    kind: enum { trellis, suh, svh, mul1 },
+ };
+ 
+ pub const Mxfp4ExpertTarget = struct {
+@@ -383,6 +416,7 @@ pub const Target = union(enum) {
+     alloc_slice_1d: *u64,
+     alloc_bf16_linear: *LinearWeight,
+     quant_fp8: LinearTarget,
++    i8w32_linear: I8W32LinearTarget,
+     exl3_linear: Exl3LinearTarget,
+     exl3_expert: Exl3ExpertTarget,
+     mxfp4_expert: Mxfp4ExpertTarget,
+@@ -394,14 +428,17 @@ pub fn matchLinear(lin: *LinearWeight, sub: []const u8, prefix: []const u8, shar
+     if (sub.len <= prefix.len or sub[prefix.len] != '.') return null;
+     const suffix = sub[prefix.len + 1 ..];
+     if (std.mem.eql(u8, suffix, "weight")) return .{ .quant_fp8 = .{ .lin = lin, .shard = shard } };
++    if (std.mem.eql(u8, suffix, "int8_w32")) return .{ .i8w32_linear = .{ .lin = lin, .shard = shard, .is_scale = false } };
++    if (std.mem.eql(u8, suffix, "int8_w32_scales")) return .{ .i8w32_linear = .{ .lin = lin, .shard = shard, .is_scale = true } };
+     if (std.mem.eql(u8, suffix, "trellis")) return .{ .exl3_linear = .{ .lin = lin, .shard = shard, .kind = .trellis } };
+     if (std.mem.eql(u8, suffix, "suh")) return .{ .exl3_linear = .{ .lin = lin, .shard = shard, .kind = .suh } };
+     if (std.mem.eql(u8, suffix, "svh")) return .{ .exl3_linear = .{ .lin = lin, .shard = shard, .kind = .svh } };
++    if (std.mem.eql(u8, suffix, "mul1")) return .{ .exl3_linear = .{ .lin = lin, .shard = shard, .kind = .mul1 } };
+     return null;
+ }
+ 
+ pub fn resolveLayerTarget(cfg: *const config_mod.Config, fmt: weights_mod.ExpertFormat, l: *LayerWeights, sub: []const u8) ?Target {
+-    if (std.mem.endsWith(u8, sub, ".qscale_weight") or std.mem.endsWith(u8, sub, ".mul1")) return null;
++    if (std.mem.endsWith(u8, sub, ".qscale_weight")) return null;
+     if (std.mem.startsWith(u8, sub, "experts.")) {
+         return resolveExpertTarget(cfg, fmt, &l.moe, sub["experts.".len..]);
+     }
+@@ -431,7 +468,7 @@ pub fn resolveLayerTarget(cfg: *const config_mod.Config, fmt: weights_mod.Expert
+ }
+ 
+ pub fn resolveMtpTarget(cfg: *const config_mod.Config, fmt: weights_mod.ExpertFormat, mtp: *MtpWeights, name: []const u8) ?Target {
+-    if (std.mem.endsWith(u8, name, ".qscale_weight") or std.mem.endsWith(u8, name, ".mul1")) return null;
++    if (std.mem.endsWith(u8, name, ".qscale_weight")) return null;
+     if (std.mem.eql(u8, name, "mtp_norm_e.weight")) return .{ .alloc_into = &mtp.norm_e };
+     if (std.mem.eql(u8, name, "mtp_norm_h.weight")) return .{ .alloc_into = &mtp.norm_h };
+     if (matchLinear(&mtp.linear, name, "mtp_linear", .replicated)) |t| return t;
+@@ -457,9 +494,11 @@ fn resolveExpertTarget(cfg: *const config_mod.Config, fmt: weights_mod.ExpertFor
+         if (std.mem.eql(u8, esub, "w1.trellis")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = false, .kind = .trellis } };
+         if (std.mem.eql(u8, esub, "w1.suh")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = false, .kind = .suh } };
+         if (std.mem.eql(u8, esub, "w1.svh")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = false, .kind = .svh } };
++        if (std.mem.eql(u8, esub, "w1.mul1")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = false, .kind = .mul1 } };
+         if (std.mem.eql(u8, esub, "w2.trellis")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = true, .kind = .trellis } };
+         if (std.mem.eql(u8, esub, "w2.suh")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = true, .kind = .suh } };
+         if (std.mem.eql(u8, esub, "w2.svh")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = true, .kind = .svh } };
++        if (std.mem.eql(u8, esub, "w2.mul1")) return .{ .exl3_expert = .{ .moe = moe, .expert = e, .is_w2 = true, .kind = .mul1 } };
+         return null;
+     }
+     if (std.mem.eql(u8, esub, "w1.weight")) return .{ .mxfp4_expert = .{ .moe = moe, .expert = e, .is_w2 = false, .is_scale = false } };
+@@ -493,6 +532,7 @@ fn resolveMqaTarget(m: *SparseMqaWeights, sub: []const u8) ?Target {
+     if (matchLinear(&m.wo, sub, "attention.wo", .row_split)) |t| return t;
+     if (std.mem.eql(u8, sub, "attention.indexer.q_input_norm.weight")) return .{ .alloc_into = &m.idx_q_norm_w };
+     if (std.mem.eql(u8, sub, "attention.indexer.q_input_norm.bias")) return .{ .alloc_into = &m.idx_q_norm_b };
++    if (std.mem.eql(u8, sub, "attention.indexer.wq_b.weight")) return .{ .alloc_bf16_linear = &m.idx_wq_b };
+     if (matchLinear(&m.idx_wq_b, sub, "attention.indexer.wq_b", .replicated)) |t| return t;
+     if (std.mem.eql(u8, sub, "attention.indexer.wk.weight")) return .{ .alloc_into = &m.idx_wk };
+     if (std.mem.eql(u8, sub, "attention.indexer.k_norm.weight")) return .{ .alloc_into = &m.idx_k_norm_w };
+@@ -506,6 +546,7 @@ fn resolveMoeDenseTarget(m: *MoeWeights, sub: []const u8) ?Target {
+     if (std.mem.eql(u8, sub, "shortcut_moe_pre_norm.weight")) return .{ .alloc_into = &m.shortcut_pre_norm };
+     if (std.mem.eql(u8, sub, "gate.weight")) return .{ .alloc_into = &m.gate };
+     if (std.mem.eql(u8, sub, "router_biases")) return .{ .router_biases = m };
++    if (std.mem.eql(u8, sub, "routed_expert_down_proj.weight")) return .{ .alloc_bf16_linear = &m.down_proj };
+     if (matchLinear(&m.down_proj, sub, "routed_expert_down_proj", .replicated)) |t| return t;
+     if (std.mem.eql(u8, sub, "routed_expert_norm.weight")) return .{ .alloc_into = &m.expert_norm };
+     if (std.mem.eql(u8, sub, "routed_expert_up_proj.weight")) return .{ .alloc_bf16_linear = &m.up_proj };
+@@ -526,30 +567,3 @@ test "hip_types: policy parser accepts R9700 exl3_int8 + 500K kv=nvme flags and
+     try std.testing.expectEqual(@as(u32, 49152), p.mtp_shortlist);
+     try std.testing.expectError(error.UnknownPolicyKey, p.apply("bogus=1"));
+ }
+-
+-test "hip_types: Nano PACK_CONTRACT tensor targets preserve BF16 healed up_proj and TP2 sharding" {
+-    const a = std.testing.allocator;
+-    const cfg_json =
+-        \\{"dim":3072,"n_layers":4,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,
+-        \\"hybrid_layer_pattern":"M-*E","moe":{"num_experts":512,"expert_hidden_dim":4096,"expert_latent_dim":768,"router_bias_space":"score"},
+-        \\"mtp":{"n_layers":1,"depth":3,"is_moe":true,"shortcut_moe":true}}
+-    ;
+-    var cfg = try config_mod.Config.parse(a, cfg_json);
+-    defer cfg.deinit(a);
+-
+-    var mqa_moe = LayerWeights{ .spec = cfg.layers[2] };
+-    const t_up = resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "routed_expert_up_proj.weight").?;
+-    try std.testing.expect(t_up == .alloc_bf16_linear);
+-    const t_down = resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "routed_expert_down_proj.trellis").?;
+-    try std.testing.expect(t_down == .exl3_linear and t_down.exl3_linear.shard == .replicated);
+-    const t_sw1 = resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "shared_experts.w1.trellis").?;
+-    try std.testing.expect(t_sw1 == .exl3_linear and t_sw1.exl3_linear.shard == .column_split);
+-    const t_sw2 = resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "shared_experts.w2.trellis").?;
+-    try std.testing.expect(t_sw2 == .exl3_linear and t_sw2.exl3_linear.shard == .row_split);
+-    try std.testing.expectEqual(@as(?Target, null), resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "shared_experts.w1.mul1"));
+-    try std.testing.expectEqual(@as(?Target, null), resolveLayerTarget(&cfg, .exl3_tiered, &mqa_moe, "attention.wq.qscale_weight"));
+-
+-    var mtp = MtpWeights{ .enabled = true };
+-    const t_mtp_sc = resolveMtpTarget(&cfg, .exl3_tiered, &mtp, "mtp_layers.0.shortcut_moe_pre_norm.weight").?;
+-    try std.testing.expect(t_mtp_sc == .alloc_into);
+-}
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index e678c389..cc131d16 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -16,6 +16,7 @@ pub const hip_types = @import("hip_types.zig");
+ pub const hip_ops = @import("hip_ops.zig");
+ pub const hip_loader = @import("hip_loader.zig");
+ pub const hip_steps = @import("hip_steps.zig");
++pub const hip_prefill = @import("hip_prefill.zig");
+ pub const hip_mtp = @import("hip_mtp.zig");
+ pub const hip_engine = @import("hip_engine.zig");
+ pub const http_util = @import("http_util.zig");
+diff --git a/zig/src/families/mistral5/weights.zig b/zig/src/families/mistral5/weights.zig
+index 9693f08f..63d44251 100644
+--- a/zig/src/families/mistral5/weights.zig
++++ b/zig/src/families/mistral5/weights.zig
+@@ -64,7 +64,9 @@ pub const Index = struct {
+         const bf = std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}) catch return false;
+         if (self.has(bf)) return true;
+         const tr = std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}) catch return false;
+-        return self.has(tr);
++        if (self.has(tr)) return true;
++        const i8w = std.fmt.bufPrint(&buf, "{s}.int8_w32", .{prefix}) catch return false;
++        return self.has(i8w);
+     }
+ 
+     /// Detects whether routed experts are stored in native MXFP4 or EXL3 half-bit trellis format.
+@@ -96,7 +98,9 @@ pub const Index = struct {
+ 
+     /// Verifies that all required global and per-layer Megatron tensors exist in the index.
+     pub fn validate(self: *const Index, cfg: *const cfg_mod.Config) !void {
+-        const has_emb = self.has("tok_embeddings.weight") or (self.has("tok_embeddings.qweight") and self.has("tok_embeddings.scale"));
++        const has_emb = self.has("tok_embeddings.weight") or
++            (self.has("tok_embeddings.qweight") and self.has("tok_embeddings.scale")) or
++            (self.has("tok_embeddings.int8_w32") and self.has("tok_embeddings.int8_w32_scales"));
+         if (!has_emb) return error.MissingTensor;
+         for ([_][]const u8{ "norm.weight", "wide_residual_readout.read_logit" }) |name| {
+             if (!self.has(name)) return error.MissingTensor;

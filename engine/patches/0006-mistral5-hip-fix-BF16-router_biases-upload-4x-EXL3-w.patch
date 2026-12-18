@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:07:13 +0700
+Subject: [PATCH 6/6] mistral5(hip): fix BF16 router_biases upload, 4x EXL3
+ wave grids, and TP2 tiered prefill gathers
+
+---
+ zig/kernels/hip/mistral5/exl3_mul24.hip   |   1 +
+ zig/src/families/mistral5/hip_loader.zig  |   7 +-
+ zig/src/families/mistral5/hip_ops.zig     |   5 +-
+ zig/src/families/mistral5/hip_prefill.zig | 114 ++++++++++++++--------
+ zig/src/families/mistral5/hip_steps.zig   |   9 +-
+ zig/src/families/mistral5/http_util.zig   |   1 +
+ zig/src/families/mistral5/mistral5.zig    |   1 +
+ 7 files changed, 91 insertions(+), 47 deletions(-)
+
+diff --git a/zig/kernels/hip/mistral5/exl3_mul24.hip b/zig/kernels/hip/mistral5/exl3_mul24.hip
+index 3e0ac22a..69ed3ef0 100644
+--- a/zig/kernels/hip/mistral5/exl3_mul24.hip
++++ b/zig/kernels/hip/mistral5/exl3_mul24.hip
+@@ -15,6 +15,7 @@ __device__ __forceinline__ int grid_blocks() {
+     return static_cast<int>(gridDim.x) * static_cast<int>(gridDim.y) * static_cast<int>(gridDim.z);
+ }
+ 
++// MUL24 (0x00DCD12D) places t = 8*lane+j at row=8*(lane>>4)+j, col=lane&15 (direct gfx12 WMMA B-fragment order).
+ template <int K2>
+ struct Mul24Win {
+     static constexpr int TW = 4 * K2;
+diff --git a/zig/src/families/mistral5/hip_loader.zig b/zig/src/families/mistral5/hip_loader.zig
+index 49a3ceba..810847d9 100644
+--- a/zig/src/families/mistral5/hip_loader.zig
++++ b/zig/src/families/mistral5/hip_loader.zig
+@@ -362,11 +362,12 @@ fn uploadTensorToRank(
+             lin_ptr.bf16_w = gpu;
+         },
+         .router_biases => |moe| {
+-            const gpu = try rk.trackAlloc(&eng.hip, raw.len);
+-            try eng.hip.htod(gpu, raw);
+-            moe.router_biases = gpu;
+             const dtype = if (obj.get("dtype")) |dv| (if (dv == .string) dv.string else "F32") else "F32";
+             try copyRouterBiasesToHost(eng.a, moe, raw, dtype);
++            const f32_bytes = std.mem.sliceAsBytes(moe.host_router_biases);
++            const gpu = try rk.trackAlloc(&eng.hip, f32_bytes.len);
++            try eng.hip.htod(gpu, f32_bytes);
++            moe.router_biases = gpu;
+         },
+         .quant_fp8 => |lt| {
+             const dims = try readShape2D(obj);
+diff --git a/zig/src/families/mistral5/hip_ops.zig b/zig/src/families/mistral5/hip_ops.zig
+index 161af79e..c6301c5e 100644
+--- a/zig/src/families/mistral5/hip_ops.zig
++++ b/zig/src/families/mistral5/hip_ops.zig
+@@ -42,7 +42,7 @@ pub fn gemvExl3Dense(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64,
+         var pr = rows;
+         var pk = K;
+         var r_args = [_]?*anyopaque{ &px, &psuh, &pxq, &pxsc, &pxsum, &pr, &pk };
+-        try eng.hip.launchOn(rk.stream, rk.k.exl3_rot_quant_i8, .{ @intCast(rows), 1, 1 }, .{ 128, 1, 1 }, 0, &r_args);
++        try eng.hip.launchOn(rk.stream, rk.k.exl3_rot_quant_i8, .{ @intCast(@divTrunc(rows + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &r_args);
+         var pt = lin.exl3_trellis;
+         var psvh = lin.exl3_svh;
+         var py = y;
+@@ -69,7 +69,8 @@ pub fn gemvExl3Dense(eng: anytype, rk: anytype, lin: types.LinearWeight, x: u64,
+     var pk2 = k2;
+     var l_args = [_]?*anyopaque{ &pxh, &pt, &stride_k, &stride_nb, &psvh, &py, &pyd, &pr, &pn, &pk, &pk2 };
+     const fn_h = if (lin.exl3_mul24) rk.k.exl3_mul24_dense_dot2 else rk.k.exl3_dense_dot2;
+-    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(N, 128)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &l_args);
++    const total_items: i32 = @divTrunc(N, 128) * rows;
++    try eng.hip.launchOn(rk.stream, fn_h, .{ @intCast(@divTrunc(total_items + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &l_args);
+ }
+ 
+ pub fn gemvI8W32Rows(eng: anytype, rk: anytype, w: u64, scales: u64, x: u64, y: u64, rows: i32, N: i32, K: i32, f32_out: bool) !void {
+diff --git a/zig/src/families/mistral5/hip_prefill.zig b/zig/src/families/mistral5/hip_prefill.zig
+index 482baa8c..a1815f08 100644
+--- a/zig/src/families/mistral5/hip_prefill.zig
++++ b/zig/src/families/mistral5/hip_prefill.zig
+@@ -71,13 +71,14 @@ pub fn forwardPrefillChunk(
+             }
+         }
+         if (spec.mixer) |mixer| {
++            const is_tiered = (eng.policy.kv_mode != .device);
+             for (eng.ranks) |*rk| {
+                 try eng.hip.setDevice(rk.device_id);
+                 const l = &rk.layers[li];
+                 try hip_ops.wideReadNormRows(eng, rk, rk.streams, l.attn_conn.read_logit, l.attn_norm, rk.norm_buf, rows);
+                 switch (mixer) {
+                     .gdp => try runGdpPrefillRank(eng, rk, l, &rk.slots[slot], rows, dim),
+-                    .sparse_mqa => try runMqaPrefillRank(
++                    .sparse_mqa => try runMqaPrefillPrepRank(
+                         eng,
+                         rk,
+                         &l.mqa,
+@@ -93,6 +94,9 @@ pub fn forwardPrefillChunk(
+                     else => {},
+                 }
+             }
++            if (mixer == .sparse_mqa and is_tiered) {
++                try finishMqaTieredPrefillAllRanks(eng, li, slot, start_pos, rows, spec.has_indexer, spec.use_sparse, dim);
++            }
+             if (eng.world > 1) try eng.allReduceBf16(rows * dim, .mixer_out);
+             for (eng.ranks) |*rk| {
+                 try eng.hip.setDevice(rk.device_id);
+@@ -219,7 +223,7 @@ fn runGdpPrefillRank(eng: anytype, rk: anytype, l: *const types.LayerWeights, sl
+     try hip_ops.gemvLinearRows(eng, rk, g.wo, rk.gdp_norm_out, rk.mixer_out, rows, dim, o_dim, false);
+ }
+ 
+-fn runMqaPrefillRank(
++fn runMqaPrefillPrepRank(
+     eng: anytype,
+     rk: anytype,
+     m: *const types.SparseMqaWeights,
+@@ -321,58 +325,87 @@ fn runMqaPrefillRank(
+         try eng.hip.launchOn(rk.stream, rk.k.dsa_indexer_topk, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+ 
++    if (is_tiered) return;
+     const pscale_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.cfg.head_dim)));
+-    if (is_tiered) {
+-        const rows_u: usize = @intCast(rows);
+-        const topk_u: usize = eng.cfg.dsa.topk;
+-        const hd_u: usize = eng.cfg.head_dim;
+-        for (0..rows_u) |r| {
+-            const seq_len: usize = @as(usize, start_pos) + r + 1;
+-            if (has_indexer and use_sparse and seq_len > topk_u) {
+-                try eng.hip.dtohAsync(std.mem.sliceAsBytes(eng.host_topk_buf), rk.topk_indices_buf + r * topk_u * 4, rk.stream);
+-                try eng.hip.syncStream(rk.stream);
+-            } else {
+-                const n_act = @min(seq_len, topk_u);
+-                const s0 = seq_len - n_act;
+-                for (0..topk_u) |i| eng.host_topk_buf[i] = if (i < n_act) @intCast(s0 + i) else -1;
+-            }
+-            const n_act = try eng.kv_stores[slot].gatherPositions(mqa_layer_idx, eng.host_topk_buf, eng.host_gather_k, eng.host_gather_ks, eng.host_gather_v, eng.host_gather_vs);
++    var pq = rk.mqa_q;
++    var pkc = mc.k_cache;
++    var pks = mc.k_scale;
++    var pvc = mc.v_cache;
++    var pvs = mc.v_scale;
++    var ptopk: u64 = if (use_sparse) rk.topk_indices_buf else 0;
++    var po = rk.mqa_out;
++    var spos: i32 = @intCast(start_pos);
++    var pr = rows;
++    var pnh: i32 = @intCast(rk.dims.mqa_heads);
++    var phd = hd;
++    var ptk: i32 = @intCast(eng.cfg.dsa.topk);
++    var pscale = pscale_val;
++    var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &ptopk, &po, &spos, &pr, &pnh, &phd, &ptk, &pscale };
++    try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_prefill_fp8_rows, .{ rk.dims.mqa_heads, @intCast(rows), 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
++    try hip_ops.gemvLinearRows(eng, rk, m.wo, rk.mqa_out, rk.mixer_out, rows, dim, q_total, false);
++}
++
++fn finishMqaTieredPrefillAllRanks(
++    eng: anytype,
++    li: usize,
++    slot: usize,
++    start_pos: u32,
++    rows: i32,
++    has_indexer: bool,
++    use_sparse: bool,
++    dim: i32,
++) !void {
++    const rows_u: usize = @intCast(rows);
++    const topk_u: usize = eng.cfg.dsa.topk;
++    const hd_u: usize = eng.cfg.head_dim;
++    const hd: i32 = @intCast(hd_u);
++    const mqa_layer_idx = eng.ranks[0].layers[li].mqa_state_idx;
++    const pscale_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd_u)));
++
++    for (0..rows_u) |r| {
++        const seq_len: usize = @as(usize, start_pos) + r + 1;
++        if (has_indexer and use_sparse and seq_len > topk_u) {
++            const rk0 = &eng.ranks[0];
++            try eng.hip.setDevice(rk0.device_id);
++            try eng.hip.dtohAsync(std.mem.sliceAsBytes(eng.host_topk_buf), rk0.topk_indices_buf + r * topk_u * 4, rk0.stream);
++            try eng.hip.syncStream(rk0.stream);
++        } else {
++            const n_act = @min(seq_len, topk_u);
++            const s0 = seq_len - n_act;
++            for (0..topk_u) |i| eng.host_topk_buf[i] = if (i < n_act) @intCast(s0 + i) else -1;
++        }
++        const n_act = try eng.kv_stores[slot].gatherPositions(mqa_layer_idx, eng.host_topk_buf, eng.host_gather_k, eng.host_gather_ks, eng.host_gather_v, eng.host_gather_vs);
++        for (eng.ranks) |*rk| {
++            try eng.hip.setDevice(rk.device_id);
++            const mc = &rk.slots[slot].mqa_caches[mqa_layer_idx];
++            const q_total: usize = rk.dims.mqa_heads * hd_u;
+             try eng.hip.htodAsync(mc.compact_k, eng.host_gather_k[0 .. n_act * hd_u], rk.stream);
+             try eng.hip.htodAsync(mc.compact_ks, std.mem.sliceAsBytes(eng.host_gather_ks[0..n_act]), rk.stream);
+             try eng.hip.htodAsync(mc.compact_v, eng.host_gather_v[0 .. n_act * hd_u], rk.stream);
+             try eng.hip.htodAsync(mc.compact_vs, std.mem.sliceAsBytes(eng.host_gather_vs[0..n_act]), rk.stream);
+-            var pq = rk.mqa_q + r * @as(usize, @intCast(q_total)) * 2;
++            var pq = rk.mqa_q + r * q_total * 2;
+             var pkc = mc.compact_k;
+             var pks = mc.compact_ks;
+             var pvc = mc.compact_v;
+             var pvs = mc.compact_vs;
+-            var po = rk.mqa_out + r * @as(usize, @intCast(q_total)) * 2;
++            var po = rk.mqa_out + r * q_total * 2;
+             var pnact: i32 = @intCast(n_act);
+             var pnh: i32 = @intCast(rk.dims.mqa_heads);
+             var phd = hd;
+             var pscale = pscale_val;
+             var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &pnact, &pnh, &phd, &pscale };
+             try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_decode_compact_fp8, .{ rk.dims.mqa_heads, 1, 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
++        }
++        for (eng.ranks) |*rk| {
++            try eng.hip.setDevice(rk.device_id);
+             try eng.hip.syncStream(rk.stream);
+         }
+-    } else {
+-        var pq = rk.mqa_q;
+-        var pkc = mc.k_cache;
+-        var pks = mc.k_scale;
+-        var pvc = mc.v_cache;
+-        var pvs = mc.v_scale;
+-        var ptopk: u64 = if (use_sparse) rk.topk_indices_buf else 0;
+-        var po = rk.mqa_out;
+-        var spos: i32 = @intCast(start_pos);
+-        var pr = rows;
+-        var pnh: i32 = @intCast(rk.dims.mqa_heads);
+-        var phd = hd;
+-        var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+-        var pscale = pscale_val;
+-        var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &ptopk, &po, &spos, &pr, &pnh, &phd, &ptk, &pscale };
+-        try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_prefill_fp8_rows, .{ rk.dims.mqa_heads, @intCast(rows), 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
+     }
+-    try hip_ops.gemvLinearRows(eng, rk, m.wo, rk.mqa_out, rk.mixer_out, rows, dim, q_total, false);
++    for (eng.ranks) |*rk| {
++        try eng.hip.setDevice(rk.device_id);
++        const q_total: i32 = @intCast(rk.dims.mqa_heads * hd_u);
++        try hip_ops.gemvLinearRows(eng, rk, rk.layers[li].mqa.wo, rk.mqa_out, rk.mixer_out, rows, dim, q_total, false);
++    }
+ }
+ 
+ fn runMoePrefillPhase1(eng: anytype, rk: anytype, m: *const types.MoeWeights, route_in: u64, shared_in: u64, rows: i32, dim: i32) !void {
+@@ -412,7 +445,8 @@ fn runMoePrefillPhase1(eng: anytype, rk: anytype, m: *const types.MoeWeights, ro
+             var prot = rk.exl3_rot_in;
+             var pk = latent;
+             var args = [_]?*anyopaque{ &px, &pids, &psuh, &prot, &pr, &ptk, &pk };
+-            try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_rot_in, .{ @intCast(rows * topk), @intCast(@divTrunc(latent, 128)), 1 }, .{ 128, 1, 1 }, 0, &args);
++            const n_rot: i32 = rows * topk * @divTrunc(latent, 128);
++            try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_rot_in, .{ @intCast(@divTrunc(n_rot + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+         }
+         {
+             var px = rk.exl3_rot_in;
+@@ -427,7 +461,8 @@ fn runMoePrefillPhase1(eng: anytype, rk: anytype, m: *const types.MoeWeights, ro
+             var pinv: f32 = 1.0 / psc;
+             var args = [_]?*anyopaque{ &px, &pptrs, &pk2, &psvh, &pids, &po, &pr, &ptk, &pn, &pk, &psc, &pinv };
+             const fn_w1 = if (t.w1_mul24) rk.k.exl3_mul24_moe_w1_relu2 else rk.k.exl3_moe_w1_relu2;
+-            try eng.hip.launchOn(rk.stream, fn_w1, .{ @intCast(@divTrunc(hidden_e + 127, 128)), @intCast(rows * topk), 1 }, .{ 128, 1, 1 }, 0, &args);
++            const n_w1: i32 = @divTrunc(hidden_e + 127, 128) * rows * topk;
++            try eng.hip.launchOn(rk.stream, fn_w1, .{ @intCast(@divTrunc(n_w1 + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+         }
+         {
+             var px = rk.moe_inter;
+@@ -443,7 +478,8 @@ fn runMoePrefillPhase1(eng: anytype, rk: anytype, m: *const types.MoeWeights, ro
+             var pk = hidden_e;
+             var args = [_]?*anyopaque{ &px, &prot, &pptrs, &pk2, &psuh, &psvh, &pids, &pwts, &po, &pr, &ptk, &pn, &pk };
+             const fn_w2 = if (t.w2_mul24) rk.k.exl3_mul24_moe_w2_accum else rk.k.exl3_moe_w2_accum;
+-            try eng.hip.launchOn(rk.stream, fn_w2, .{ @intCast(@divTrunc(latent + 127, 128)), @intCast(rows), 1 }, .{ 128, 1, 1 }, 0, &args);
++            const n_w2: i32 = @divTrunc(latent + 127, 128) * rows;
++            try eng.hip.launchOn(rk.stream, fn_w2, .{ @intCast(@divTrunc(n_w2 + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+         }
+     } else {
+         var pr = rows;
+diff --git a/zig/src/families/mistral5/hip_steps.zig b/zig/src/families/mistral5/hip_steps.zig
+index b53a303d..c0d1c3b2 100644
+--- a/zig/src/families/mistral5/hip_steps.zig
++++ b/zig/src/families/mistral5/hip_steps.zig
+@@ -438,7 +438,8 @@ fn runExl3Experts(eng: anytype, rk: anytype, m: *const types.MoeWeights, topk: i
+         var prot = rk.exl3_rot_in;
+         var pk = latent;
+         var args = [_]?*anyopaque{ &px, &pids, &psuh, &prot, &rows, &ptk, &pk };
+-        try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_rot_in, .{ @intCast(topk), @intCast(@divTrunc(latent, 128)), 1 }, .{ 128, 1, 1 }, 0, &args);
++        const n_rot: i32 = topk * @divTrunc(latent, 128);
++        try eng.hip.launchOn(rk.stream, rk.k.exl3_moe_rot_in, .{ @intCast(@divTrunc(n_rot + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+     }
+     {
+         var px = rk.exl3_rot_in;
+@@ -453,7 +454,8 @@ fn runExl3Experts(eng: anytype, rk: anytype, m: *const types.MoeWeights, topk: i
+         var pinv: f32 = 1.0 / psc;
+         var args = [_]?*anyopaque{ &px, &pptrs, &pk2, &psvh, &pids, &po, &rows, &ptk, &pn, &pk, &psc, &pinv };
+         const fn_w1 = if (t.w1_mul24) rk.k.exl3_mul24_moe_w1_relu2 else rk.k.exl3_moe_w1_relu2;
+-        try eng.hip.launchOn(rk.stream, fn_w1, .{ @intCast(@divTrunc(hidden_e + 127, 128)), @intCast(topk), 1 }, .{ 128, 1, 1 }, 0, &args);
++        const n_w1: i32 = @divTrunc(hidden_e + 127, 128) * topk;
++        try eng.hip.launchOn(rk.stream, fn_w1, .{ @intCast(@divTrunc(n_w1 + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+     }
+     {
+         var px = rk.moe_inter;
+@@ -469,6 +471,7 @@ fn runExl3Experts(eng: anytype, rk: anytype, m: *const types.MoeWeights, topk: i
+         var pk = hidden_e;
+         var args = [_]?*anyopaque{ &px, &prot, &pptrs, &pk2, &psuh, &psvh, &pids, &pwts, &po, &rows, &ptk, &pn, &pk };
+         const fn_w2 = if (t.w2_mul24) rk.k.exl3_mul24_moe_w2_accum else rk.k.exl3_moe_w2_accum;
+-        try eng.hip.launchOn(rk.stream, fn_w2, .{ @intCast(@divTrunc(latent + 127, 128)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++        const n_w2: i32 = @divTrunc(latent + 127, 128);
++        try eng.hip.launchOn(rk.stream, fn_w2, .{ @intCast(@divTrunc(n_w2 + 3, 4)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+     }
+ }
+diff --git a/zig/src/families/mistral5/http_util.zig b/zig/src/families/mistral5/http_util.zig
+index 2ddd8f55..2f3234e9 100644
+--- a/zig/src/families/mistral5/http_util.zig
++++ b/zig/src/families/mistral5/http_util.zig
+@@ -192,6 +192,7 @@ pub fn handleTokenize(a: Allocator, fd: c_int, tk: *const tekken.Tekken, body: [
+         return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid json\"}");
+     };
+     defer parsed.deinit();
++    if (parsed.value != .object) return sendJson(a, fd, "400 Bad Request", "{\"error\":\"expected object\"}");
+     const o = parsed.value.object;
+     const prompt = if (o.get("prompt")) |v| (if (v == .string) v.string else "") else "";
+     const add_spec = if (o.get("add_special_tokens")) |v| (if (v == .bool) v.bool else true) else true;
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index cc131d16..ec5e828d 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -37,4 +37,5 @@ test {
+     _ = tp_plan;
+     _ = kv_nvme;
+     _ = hip_types;
++    _ = hip_prefill;
+ }

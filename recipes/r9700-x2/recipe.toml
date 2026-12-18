@@ -20,8 +20,8 @@ schema = 2
 
 [engine.hip]
 repo = "https://github.com/ashhart/TensorFold.git"
-rev = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
-tree = "dea27f56ad92638a7656ff4fbd7c9a933c026790"
+rev = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
+tree = "4bb360d2ce6086a34bc1a20280d51fa793f184b6"
 series = ["patches"]
 
 [engine.hip.build]
@@ -29,8 +29,18 @@ vars = { HIPCC = "/opt/rocm/bin/hipcc", ARCH = "gfx1201", JOBS = "12" }
 executables = ["HIPCC"]
 steps = [
     ["zig", "build", "compile-mistral5-hip", "-Dhip=true", "-Dhipcc={HIPCC}", "-Dhip-arch={ARCH}", "-j{JOBS}"],
+    ["bash", "zig/kernels/hip/mistral5/build_kernels.sh", "zig-out/kernels"],
 ]
-outputs = ["zig-out/bin/mistral5-hip-server", "zig-out/bin/mistral5-verify"]
+outputs = [
+    "zig-out/bin/mistral5-hip-server",
+    "zig-out/bin/mistral5-verify",
+    "zig-out/kernels/mistral5_ops.hsaco",
+    "zig-out/kernels/mistral5_gemm_moe.hsaco",
+    "zig-out/kernels/mistral5_gdp.hsaco",
+    "zig-out/kernels/mistral5_mqa.hsaco",
+    "zig-out/kernels/mistral5_exl3.hsaco",
+    "zig-out/kernels/mistral5_exl3_mul24.hsaco",
+]
 
 # Structured outputs & required tool calls (proven on Qwen4 1x R9700 release).
 [[engine.hip.build.addon]]

@@ -9,14 +9,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from recipe_kit import check, cli, hardware, manifest, profiles, results, roofline
+from recipe_kit import check, cli, engine, hardware, manifest, profiles, results, roofline
 from tensorfold_testkit import receipt
 from tensorfold_testkit.gates import hashes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KIT_REV = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
-ENGINE_REV = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
-ENGINE_TREE = "dea27f56ad92638a7656ff4fbd7c9a933c026790"
+ENGINE_REV = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
+ENGINE_TREE = "4bb360d2ce6086a34bc1a20280d51fa793f184b6"
 WEIGHTS_REV = "791d8242d4a87ee782be21033d3b712e08f8886c"
 EXPECTED_POLICY = (
     "exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152"
@@ -66,6 +66,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         self.assertEqual(recipe.ships, ("default",))
         self.assertEqual(recipe.engines["hip"].rev, ENGINE_REV)
         self.assertEqual(recipe.engines["hip"].tree, ENGINE_TREE)
+        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["hip"].series)), 6)
         self.assertEqual(recipe.data["weights"]["rev"], WEIGHTS_REV)
         self.assertEqual(recipe.data["weights"]["sha256"], "config/kusuriya-3.25bpw.sha256")
         self.assertEqual(recipe.model_exacts.modalities, ("text", "image"))

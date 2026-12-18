@@ -1,0 +1,976 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 10:54:33 +0700
+Subject: [PATCH 2/6] Address review: EXL3 dense + Q8_row embed, 3-pass 450K
+ DSA top-k, MTP3 verify/rollback, and companion cubin loader
+
+---
+ zig/kernels/cuda/mistral5_moe.cuh         |   2 +-
+ zig/kernels/cuda/mistral5_mqa.cuh         | 100 ++++++++++++-----
+ zig/kernels/cuda/mistral5_ops.cu          |  37 +++++-
+ zig/src/families/mistral5/config.zig      |   3 +
+ zig/src/families/mistral5/cuda_engine.zig |  83 +++++++++++++-
+ zig/src/families/mistral5/cuda_loader.zig | 117 +++++++++++++++++--
+ zig/src/families/mistral5/cuda_steps.zig  |  76 ++++++++++++-
+ zig/src/families/mistral5/cuda_types.zig  | 130 +++++++++++++++++++---
+ zig/src/families/mistral5/mistral5.zig    |   1 +
+ zig/src/families/mistral5/vision.zig      |   6 +-
+ 10 files changed, 488 insertions(+), 67 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe.cuh b/zig/kernels/cuda/mistral5_moe.cuh
+index abfce07d..06fccd37 100644
+--- a/zig/kernels/cuda/mistral5_moe.cuh
++++ b/zig/kernels/cuda/mistral5_moe.cuh
+@@ -205,7 +205,7 @@ __global__ void tf_ml5_router_topk(
+     float* __restrict__ top_weights,
+     int32_t rows, int32_t E, int32_t topk, float routed_scale, int32_t bias_on_logits) {
+   const int32_t row = blockIdx.x;
+-  if (row >= rows || threadIdx.x != 0) return;
++  if (row >= rows || threadIdx.x != 0 || topk <= 0 || topk > 16) return;
+   const float* lr = logits + (int64_t)row * E;
+ 
+   int32_t ids[16];
+diff --git a/zig/kernels/cuda/mistral5_mqa.cuh b/zig/kernels/cuda/mistral5_mqa.cuh
+index d7a7900f..abd36741 100644
+--- a/zig/kernels/cuda/mistral5_mqa.cuh
++++ b/zig/kernels/cuda/mistral5_mqa.cuh
+@@ -114,7 +114,7 @@ __global__ void tf_ml5_kv_write_fp8_rows(
+   }
+ }
+ 
+-// Lightning Indexer score and top-k selection for 450K+ context DSA sharing.
++// DSA Lightning Indexer scoring + 3-pass IEEE-754 radix-histogram top-k selection for 450K KV.
+ __global__ void tf_ml5_dsa_indexer_topk(
+     const __nv_bfloat16* __restrict__ q_idx,
+     const float* __restrict__ head_weights,
+@@ -123,7 +123,8 @@ __global__ void tf_ml5_dsa_indexer_topk(
+     float* __restrict__ score_scratch,
+     int32_t* __restrict__ topk_indices,
+     const int32_t* __restrict__ d_meta,
+-    int32_t start_pos, int32_t rows, int32_t idx_heads, int32_t idx_dim, int32_t topk, int32_t use_indirect) {
++    int32_t start_pos, int32_t rows, int32_t score_stride,
++    int32_t idx_heads, int32_t idx_dim, int32_t topk, int32_t use_indirect) {
+   const int32_t r = blockIdx.x;
+   if (r >= rows) return;
+   const int32_t pos_t = (use_indirect != 0) ? d_meta[1] : (start_pos + r);
+@@ -137,10 +138,17 @@ __global__ void tf_ml5_dsa_indexer_topk(
+     return;
+   }
+ 
+-  float* scores = score_scratch + (int64_t)r * seq_len;
++  const int64_t stride = (score_stride > 0) ? (int64_t)score_stride : (int64_t)seq_len;
++  float* scores = score_scratch + (int64_t)r * stride;
+   const __nv_bfloat16* qr = q_idx + (int64_t)r * idx_heads * idx_dim;
+   const float* wr = head_weights + (int64_t)r * idx_heads;
+   const float scale = rsqrtf((float)idx_dim) / (float)idx_heads;
++
++  __shared__ uint32_t hist[1024];
++  __shared__ uint32_t s_c1, s_gt1, s_cutoff20, s_out_cnt;
++  for (int32_t b = threadIdx.x; b < 1024; b += blockDim.x) hist[b] = 0;
++  __syncthreads();
++
+   for (int32_t p = threadIdx.x; p < seq_len; p += blockDim.x) {
+     const float ks = __ldg(k_idx_scale + p);
+     const uint8_t* kp = k_idx_cache + (int64_t)p * idx_dim;
+@@ -156,38 +164,76 @@ __global__ void tf_ml5_dsa_indexer_topk(
+       const float relu_dot = dot > 0.0f ? dot : 0.0f;
+       total = fmaf(wr[h] * scale, relu_dot, total);
+     }
+-    scores[p] = total;
++    const float safe_v = isnan(total) ? -1e30f : total;
++    scores[p] = safe_v;
++    const uint32_t u = __float_as_uint(safe_v);
++    const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++    atomicAdd(&hist[key >> 22], 1u);
+   }
+   __syncthreads();
+ 
+-  __shared__ float s_val[256];
+-  __shared__ int32_t s_pos[256];
+-  for (int32_t k = 0; k < topk; ++k) {
+-    float best_v = -1e30f;
+-    int32_t best_p = -1;
+-    for (int32_t p = threadIdx.x; p < seq_len; p += blockDim.x) {
+-      const float v = scores[p];
+-      if (v > best_v) {
+-        best_v = v;
+-        best_p = p;
++  if (threadIdx.x == 0) {
++    uint32_t cum = 0;
++    uint32_t c1 = 0;
++    uint32_t gt1 = 0;
++    for (int32_t b = 1023; b >= 0; --b) {
++      if (cum + hist[b] >= (uint32_t)topk) {
++        c1 = (uint32_t)b;
++        gt1 = cum;
++        break;
+       }
++      cum += hist[b];
+     }
+-    s_val[threadIdx.x] = best_v;
+-    s_pos[threadIdx.x] = best_p;
+-    __syncthreads();
+-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-      if (threadIdx.x < s && s_val[threadIdx.x + s] > s_val[threadIdx.x]) {
+-        s_val[threadIdx.x] = s_val[threadIdx.x + s];
+-        s_pos[threadIdx.x] = s_pos[threadIdx.x + s];
++    s_c1 = c1;
++    s_gt1 = gt1;
++  }
++  __syncthreads();
++
++  for (int32_t b = threadIdx.x; b < 1024; b += blockDim.x) hist[b] = 0;
++  __syncthreads();
++
++  const uint32_t c1 = s_c1;
++  for (int32_t p = threadIdx.x; p < seq_len; p += blockDim.x) {
++    const uint32_t u = __float_as_uint(scores[p]);
++    const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++    if ((key >> 22) == c1) atomicAdd(&hist[(key >> 12) & 1023u], 1u);
++  }
++  __syncthreads();
++
++  if (threadIdx.x == 0) {
++    uint32_t cum = s_gt1;
++    uint32_t c2 = 0;
++    for (int32_t b = 1023; b >= 0; --b) {
++      if (cum + hist[b] >= (uint32_t)topk) {
++        c2 = (uint32_t)b;
++        break;
+       }
+-      __syncthreads();
++      cum += hist[b];
+     }
+-    if (threadIdx.x == 0) {
+-      const int32_t win = s_pos[0];
+-      out_idx[k] = win;
+-      if (win >= 0) scores[win] = -1e30f;
++    s_cutoff20 = (c1 << 10) | c2;
++    s_out_cnt = 0;
++  }
++  __syncthreads();
++
++  const uint32_t cutoff20 = s_cutoff20;
++  for (int32_t p = threadIdx.x; p < seq_len; p += blockDim.x) {
++    const uint32_t u = __float_as_uint(scores[p]);
++    const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++    if ((key >> 12) > cutoff20) {
++      const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
++      if (idx < (uint32_t)topk) out_idx[idx] = p;
++    }
++  }
++  __syncthreads();
++
++  for (int32_t p = threadIdx.x; p < seq_len; p += blockDim.x) {
++    if (s_out_cnt >= (uint32_t)topk) break;
++    const uint32_t u = __float_as_uint(scores[p]);
++    const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++    if ((key >> 12) == cutoff20) {
++      const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
++      if (idx < (uint32_t)topk) out_idx[idx] = p;
+     }
+-    __syncthreads();
+   }
+ }
+ 
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index ae70001f..7594dc97 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -1,5 +1,6 @@
+ // Mistral 5 core CUDA kernels (Wide Residual, vision splice, norms, GDP-3 + rollback) for sm_120/sm_121.
+ #include <cuda_bf16.h>
++#include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ #include <math.h>
+ #include <stdint.h>
+@@ -81,6 +82,38 @@ __global__ void tf_ml5_embed_init_rows(
+   }
+ }
+ 
++// Single-token Q8_row indirect embed_init with optional Pixtral vision override (PACK_CONTRACT §3.3).
++__global__ void tf_ml5_embed_init_q8_indirect(
++    const int8_t* __restrict__ tok_qw,
++    const half* __restrict__ tok_scale,
++    const __nv_bfloat16* __restrict__ vision_override,
++    float* __restrict__ streams,
++    const int32_t* __restrict__ d_meta,
++    int32_t num_res, int32_t dim) {
++  const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
++  if (c >= dim) return;
++  const int32_t flags = d_meta[3];
++  const int32_t tid = d_meta[0];
++  const float v = ((flags & 1) != 0 && vision_override != nullptr)
++      ? __bfloat162float(vision_override[c])
++      : ((float)tok_qw[(int64_t)tid * dim + c] * __half2float(tok_scale[tid]));
++  for (int32_t r = 0; r < num_res; ++r) {
++    streams[(int64_t)r * dim + c] = v;
++  }
++}
++
++// Single-token Q8_row embedding decode to BF16 row (used by MTP3 draft step).
++__global__ void tf_ml5_embed_lookup_q8(
++    const int8_t* __restrict__ tok_qw,
++    const half* __restrict__ tok_scale,
++    __nv_bfloat16* __restrict__ out,
++    int32_t token_id, int32_t dim) {
++  const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
++  if (c >= dim) return;
++  const float v = (float)tok_qw[(int64_t)token_id * dim + c] * __half2float(tok_scale[token_id]);
++  out[c] = __float2bfloat16_rn(v);
++}
++
+ // Wide Residual read (FP32 streams) fused with RMSNorm (BF16 output).
+ __global__ void tf_ml5_wide_read_rms_norm(
+     const float* __restrict__ streams,
+@@ -89,7 +122,7 @@ __global__ void tf_ml5_wide_read_rms_norm(
+     __nv_bfloat16* __restrict__ out,
+     int32_t rows, int32_t num_res, int32_t dim, float eps) {
+   const int32_t row = blockIdx.x;
+-  if (row >= rows) return;
++  if (row >= rows || num_res <= 0 || num_res > 8) return;
+   extern __shared__ float smem[];
+   float* mix = smem;
+   float* red = smem + dim;
+@@ -132,7 +165,7 @@ __global__ void tf_ml5_wide_write(
+     int32_t rows, int32_t num_res, int32_t dim, float max_forget) {
+   const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+   const int64_t total = (int64_t)rows * dim;
+-  if (idx >= total) return;
++  if (idx >= total || num_res <= 0 || num_res > 8) return;
+   const int32_t row = (int32_t)(idx / dim);
+   const int32_t col = (int32_t)(idx % dim);
+   const float u = __bfloat162float(update[idx]);
+diff --git a/zig/src/families/mistral5/config.zig b/zig/src/families/mistral5/config.zig
+index 0aa391d6..5d3e1f57 100644
+--- a/zig/src/families/mistral5/config.zig
++++ b/zig/src/families/mistral5/config.zig
+@@ -263,6 +263,9 @@ pub const Config = struct {
+             mtp = mc;
+         };
+ 
++        if (wr.num_residuals == 0 or wr.num_residuals > 8) return error.UnsupportedWideResidualCount;
++        if (moe.num_experts_per_tok == 0 or moe.num_experts_per_tok > 16) return error.UnsupportedRouterTopK;
++
+         return .{
+             .dim = getU32(o, "dim", 5632),
+             .n_layers = getU32(o, "n_layers", @intCast(pattern.len)),
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index fb0f5e3c..795025c1 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -30,6 +30,8 @@ pub const Engine = struct {
+     num_slots: u32,
+ 
+     tok_embeddings: CUdeviceptr = 0,
++    tok_embed_qweight: CUdeviceptr = 0,
++    tok_embed_scale: CUdeviceptr = 0,
+     readout_logit: CUdeviceptr = 0,
+     final_norm: CUdeviceptr = 0,
+     lm_head: Fp8Linear = .{},
+@@ -77,6 +79,8 @@ pub const Engine = struct {
+     top_ids: CUdeviceptr = 0,
+     top_weights: CUdeviceptr = 0,
+     latent_in: CUdeviceptr = 0,
++    exl3_dense_xh: CUdeviceptr = 0,
++    exl3_dense_counters: CUdeviceptr = 0,
+     exl3_rot_in: CUdeviceptr = 0,
+     moe_inter: CUdeviceptr = 0,
+     exl3_inter_rot: CUdeviceptr = 0,
+@@ -114,7 +118,12 @@ pub const Engine = struct {
+ 
+         const cubin = try std.Io.Dir.cwd().readFileAlloc(io, cubin_path, a, .limited(32 << 20));
+         defer a.free(cubin);
+-        const kernels = try Kernels.load(&cuda, cubin);
++        var kernels = try Kernels.load(&cuda, cubin);
++        if (std.fs.path.dirname(cubin_path)) |cubin_dir| {
++            loadOptionalCubin(io, a, &cuda, &kernels, cubin_dir, "mistral5_exl3_experts.cubin", .exl3_experts);
++            loadOptionalCubin(io, a, &cuda, &kernels, cubin_dir, "exl3_linear.cubin", .exl3_dense);
++            loadOptionalCubin(io, a, &cuda, &kernels, cubin_dir, "mistral5_gdp.cubin", .gdp_overrides);
++        }
+ 
+         const layers = try a.alloc(LayerWeights, cfg.layers.len);
+         errdefer a.free(layers);
+@@ -169,11 +178,13 @@ pub const Engine = struct {
+             if (l.moe.exl3.host_w1_k2.len > 0) self.a.free(l.moe.exl3.host_w1_k2);
+             if (l.moe.exl3.host_w2_ptrs.len > 0) self.a.free(l.moe.exl3.host_w2_ptrs);
+             if (l.moe.exl3.host_w2_k2.len > 0) self.a.free(l.moe.exl3.host_w2_k2);
++            if (l.moe.host_router_biases.len > 0) self.a.free(l.moe.host_router_biases);
+         }
+         if (self.mtp.moe.exl3.host_w1_ptrs.len > 0) self.a.free(self.mtp.moe.exl3.host_w1_ptrs);
+         if (self.mtp.moe.exl3.host_w1_k2.len > 0) self.a.free(self.mtp.moe.exl3.host_w1_k2);
+         if (self.mtp.moe.exl3.host_w2_ptrs.len > 0) self.a.free(self.mtp.moe.exl3.host_w2_ptrs);
+         if (self.mtp.moe.exl3.host_w2_k2.len > 0) self.a.free(self.mtp.moe.exl3.host_w2_k2);
++        if (self.mtp.moe.host_router_biases.len > 0) self.a.free(self.mtp.moe.host_router_biases);
+         for (self.slots) |sl| {
+             if (sl.decode_graph) |g| _ = self.cuda.cuGraphExecDestroy(g);
+             if (sl.prefill_graph) |g| _ = self.cuda.cuGraphExecDestroy(g);
+@@ -234,9 +245,11 @@ pub const Engine = struct {
+ 
+     pub fn resolveTarget(self: *Engine, name: []const u8) ?types.Target {
+         if (std.mem.eql(u8, name, "tok_embeddings.weight")) return .{ .alloc_into = &self.tok_embeddings };
++        if (std.mem.eql(u8, name, "tok_embeddings.qweight")) return .{ .alloc_into = &self.tok_embed_qweight };
++        if (std.mem.eql(u8, name, "tok_embeddings.scale")) return .{ .alloc_into = &self.tok_embed_scale };
+         if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) return .{ .alloc_into = &self.readout_logit };
+         if (std.mem.eql(u8, name, "norm.weight")) return .{ .alloc_into = &self.final_norm };
+-        if (std.mem.eql(u8, name, "output.weight")) return .{ .quant_fp8 = &self.lm_head };
++        if (types.matchLinear(&self.lm_head, name, "output")) |t| return t;
+         if (self.mtp.enabled and std.mem.startsWith(u8, name, "mtp_")) {
+             return types.resolveMtpTarget(&self.cfg, self.expert_format, &self.mtp, name);
+         }
+@@ -248,7 +261,46 @@ pub const Engine = struct {
+         return types.resolveLayerTarget(&self.cfg, self.expert_format, l, rest[dot + 1 ..]);
+     }
+ 
++    fn gemvExl3Dense(self: *const Engine, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, N: i32, K: i32, y_dtype: i32) !void {
++        const rot_fn = self.k.exl3_rot_in orelse return error.MissingExl3DenseKernel;
++        const k2_u: usize = lin.exl3_k2;
++        if (k2_u >= self.k.exl3_linear_fns.len) return error.UnsupportedExl3K2;
++        const lin_fn = self.k.exl3_linear_fns[k2_u] orelse return error.MissingExl3DenseKernel;
++        var r_args = types.Exl3RotInArgs{
++            .x = x,
++            .suh = lin.exl3_suh,
++            .xh = self.exl3_dense_xh,
++            .x_dtype = 1,
++            .m = 1,
++            .k = K,
++        };
++        var rot_ptrs = [_]?*anyopaque{&r_args};
++        try self.cuda.launchOn(self.stream, rot_fn, .{ @intCast(@divTrunc(K + 511, 512)), 1, 1 }, .{ 128, 1, 1 }, 0, &rot_ptrs);
++
++        const tw: i64 = 4 * @as(i64, @intCast(k2_u));
++        var l_args = types.Exl3LinearArgs{
++            .xh = self.exl3_dense_xh,
++            .t = lin.exl3_trellis,
++            .stride_k = @divTrunc(@as(i64, N), 16) * tw,
++            .stride_nb = 8 * tw,
++            .svh = lin.exl3_svh,
++            .bias = 0,
++            .y = y,
++            .z = 0,
++            .counters = self.exl3_dense_counters,
++            .y_dtype = y_dtype,
++            .n = N,
++            .sk = 1,
++            .m = 1,
++            .k = K,
++        };
++        var lin_ptrs = [_]?*anyopaque{&l_args};
++        const smem: u32 = 4 * 128 * 4;
++        try self.cuda.launchOn(self.stream, lin_fn, .{ @intCast(@divTrunc(N, 128)), 1, 1 }, .{ 128, 1, 1 }, smem, &lin_ptrs);
++    }
++
+     pub fn gemvFp8(self: *const Engine, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, N: i32, K: i32) !void {
++        if (lin.exl3_k2 != 0) return self.gemvExl3Dense(lin, x, y, N, K, 1);
+         var pw = lin.w;
+         var psc = lin.scale;
+         var px = x;
+@@ -261,6 +313,7 @@ pub const Engine = struct {
+     }
+ 
+     pub fn gemvFp8F32(self: *const Engine, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, N: i32, K: i32) !void {
++        if (lin.exl3_k2 != 0) return self.gemvExl3Dense(lin, x, y, N, K, 2);
+         var pw = lin.w;
+         var psc = lin.scale;
+         var px = x;
+@@ -395,4 +448,30 @@ pub const Engine = struct {
+     pub fn forwardMtpDraft(self: *Engine, slot: usize, next_token_id: u32, pos: u32) !u32 {
+         return steps.forwardMtpDraft(self, slot, next_token_id, pos);
+     }
++
++    pub fn verifyMtpDrafts(self: *Engine, slot: usize, committed_token: u32, drafts: []const u32, start_pos: u32) !steps.MtpVerifyResult {
++        return steps.verifyMtpDrafts(self, slot, committed_token, drafts, start_pos);
++    }
+ };
++
++const CompanionKind = enum { exl3_experts, exl3_dense, gdp_overrides };
++
++fn loadOptionalCubin(
++    io: std.Io,
++    a: Allocator,
++    cuda: *const Cuda,
++    k: *Kernels,
++    dir: []const u8,
++    file: []const u8,
++    kind: CompanionKind,
++) void {
++    const full = std.fs.path.join(a, &.{ dir, file }) catch return;
++    defer a.free(full);
++    const bytes = std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(64 << 20)) catch return;
++    defer a.free(bytes);
++    switch (kind) {
++        .exl3_experts => k.loadExl3Experts(cuda, bytes) catch {},
++        .exl3_dense => k.loadExl3Dense(cuda, bytes) catch {},
++        .gdp_overrides => k.loadGdpOverrides(cuda, bytes) catch {},
++    }
++}
+diff --git a/zig/src/families/mistral5/cuda_loader.zig b/zig/src/families/mistral5/cuda_loader.zig
+index 11e25134..3c04bc45 100644
+--- a/zig/src/families/mistral5/cuda_loader.zig
++++ b/zig/src/families/mistral5/cuda_loader.zig
+@@ -49,14 +49,27 @@ fn allocMoeWeights(eng: anytype, moe: *types.MoeWeights, E: usize, hidden_e: usi
+ pub fn finalizeExl3Tables(eng: anytype) !void {
+     if (eng.expert_format != .exl3_tiered) return;
+     for (eng.layers) |*l| {
+-        if (l.spec.ffn == .moe) try uploadExl3Table(eng, &l.moe.exl3);
++        if (l.spec.ffn == .moe) try validateAndUploadExl3Table(eng, &l.moe);
+     }
+     if (eng.mtp.enabled and eng.cfg.mtp != null and eng.cfg.mtp.?.is_moe) {
+-        try uploadExl3Table(eng, &eng.mtp.moe.exl3);
++        try validateAndUploadExl3Table(eng, &eng.mtp.moe);
+     }
+ }
+ 
+-fn uploadExl3Table(eng: anytype, t: *types.Exl3ExpertTable) !void {
++/// Validates PACK_CONTRACT §3.1 invariant (`router_biases[e] <= -1e20f` whenever `k2 == 0`).
++pub fn validatePrunedExperts(w1_k2: []const i32, w2_k2: []const i32, biases: []const f32) !void {
++    if (w1_k2.len != w2_k2.len) return error.BadPrunedExpertTable;
++    for (w1_k2, w2_k2, 0..) |k1, k2, e| {
++        if (k1 == 0 or k2 == 0) {
++            if (k1 != 0 or k2 != 0) return error.HalfPrunedExpert;
++            if (e >= biases.len or biases[e] > -1.0e20) return error.UnmaskedPrunedExpert;
++        }
++    }
++}
++
++fn validateAndUploadExl3Table(eng: anytype, moe: *types.MoeWeights) !void {
++    const t = &moe.exl3;
++    try validatePrunedExperts(t.host_w1_k2, t.host_w2_k2, moe.host_router_biases);
+     try eng.cuda.htod(t.w1_trellis_ptrs, std.mem.sliceAsBytes(t.host_w1_ptrs));
+     try eng.cuda.htod(t.w1_k2, std.mem.sliceAsBytes(t.host_w1_k2));
+     try eng.cuda.htod(t.w2_trellis_ptrs, std.mem.sliceAsBytes(t.host_w2_ptrs));
+@@ -135,6 +148,10 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
+     self.top_ids = try self.trackAlloc(16 * 4);
+     self.top_weights = try self.trackAlloc(16 * 4);
+     self.latent_in = try self.trackAlloc(latent * 2);
++    const max_dense_k: usize = @max(@max(@as(usize, cfg.hidden_dim), dim * 2), o_dim);
++    self.exl3_dense_xh = try self.trackAlloc(max_dense_k * 2);
++    self.exl3_dense_counters = try self.trackAlloc(256 * 4);
++    try self.cuda.zero(self.exl3_dense_counters, 256 * 4);
+     self.exl3_rot_in = try self.trackAlloc(@as(usize, cfg.moe.num_experts_per_tok) * latent * 2);
+     self.moe_inter = try self.trackAlloc(@as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+     self.exl3_inter_rot = try self.trackAlloc(@as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+@@ -162,7 +179,10 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+ 
+     const parsed = try std.json.parseFromSlice(std.json.Value, eng.a, idx_text, .{});
+     defer parsed.deinit();
+-    const wm = parsed.value.object.get("weight_map").?.object;
++    if (parsed.value != .object) return error.BadSafetensors;
++    const wm_val = parsed.value.object.get("weight_map") orelse return error.BadSafetensors;
++    if (wm_val != .object) return error.BadSafetensors;
++    const wm = wm_val.object;
+ 
+     var shard_set: std.StringHashMapUnmanaged(void) = .empty;
+     defer shard_set.deinit(eng.a);
+@@ -195,17 +215,23 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+         const data_base: u64 = 8 + hdr_len;
+         const hdr_parsed = try std.json.parseFromSlice(std.json.Value, eng.a, hdr_buf, .{});
+         defer hdr_parsed.deinit();
++        if (hdr_parsed.value != .object) return error.BadSafetensors;
+ 
+         var hit = hdr_parsed.value.object.iterator();
+         while (hit.next()) |entry| {
+             const name = entry.key_ptr.*;
+             if (std.mem.eql(u8, name, "__metadata__")) continue;
+             const dest = eng.resolveTarget(name) orelse continue;
+-
++            if (entry.value_ptr.* != .object) return error.BadSafetensors;
+             const obj = entry.value_ptr.object;
+-            const offs = obj.get("data_offsets").?.array.items;
+-            const off0: u64 = @intCast(offs[0].integer);
+-            const off1: u64 = @intCast(offs[1].integer);
++            const offs_v = obj.get("data_offsets") orelse return error.BadSafetensors;
++            if (offs_v != .array or offs_v.array.items.len < 2) return error.BadSafetensors;
++            if (offs_v.array.items[0] != .integer or offs_v.array.items[1] != .integer) return error.BadSafetensors;
++            const raw0 = offs_v.array.items[0].integer;
++            const raw1 = offs_v.array.items[1].integer;
++            if (raw0 < 0 or raw1 < raw0) return error.BadSafetensors;
++            const off0: u64 = @intCast(raw0);
++            const off1: u64 = @intCast(raw1);
+             const nbytes: usize = @intCast(off1 - off0);
+ 
+             if (stage.len < nbytes) {
+@@ -223,10 +249,22 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+                     slot_ptr.* = gpu;
+                 },
+                 .copy_at => |dst_ptr| try eng.cuda.htod(dst_ptr, stage[0..nbytes]),
++                .router_biases => |moe| {
++                    const gpu = try eng.trackAlloc(nbytes);
++                    try eng.cuda.htod(gpu, stage[0..nbytes]);
++                    moe.router_biases = gpu;
++                    const dtype = if (obj.get("dtype")) |dv| (if (dv == .string) dv.string else "F32") else "F32";
++                    try copyRouterBiasesToHost(eng.a, moe, stage[0..nbytes], dtype);
++                },
+                 .quant_fp8 => |lin_ptr| {
+-                    const shape = obj.get("shape").?.array.items;
+-                    const N: i32 = @intCast(shape[0].integer);
+-                    const K: i32 = @intCast(shape[1].integer);
++                    const shape_v = obj.get("shape") orelse return error.BadSafetensors;
++                    if (shape_v != .array or shape_v.array.items.len < 2) return error.BadSafetensors;
++                    if (shape_v.array.items[0] != .integer or shape_v.array.items[1] != .integer) return error.BadSafetensors;
++                    const s0 = shape_v.array.items[0].integer;
++                    const s1 = shape_v.array.items[1].integer;
++                    if (s0 <= 0 or s1 <= 0) return error.BadSafetensors;
++                    const N: i32 = @intCast(s0);
++                    const K: i32 = @intCast(s1);
+                     if (gpu_stage_cap < nbytes) {
+                         if (gpu_stage != 0) eng.cuda.free(gpu_stage);
+                         gpu_stage = try eng.cuda.alloc(nbytes);
+@@ -244,6 +282,26 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+                     try eng.cuda.launch(eng.k.quantize_bf16_to_fp8, .{ @intCast(N), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+                     try eng.cuda.sync();
+                 },
++                .exl3_linear => |ex| {
++                    const gpu = try eng.trackAlloc(nbytes);
++                    try eng.cuda.htod(gpu, stage[0..nbytes]);
++                    switch (ex.kind) {
++                        .trellis => {
++                            const shape_v = obj.get("shape") orelse return error.BadSafetensors;
++                            if (shape_v != .array or shape_v.array.items.len != 3) return error.BadSafetensors;
++                            const last_dim = shape_v.array.items[2];
++                            if (last_dim != .integer or last_dim.integer <= 0 or @mod(last_dim.integer, 8) != 0) {
++                                return error.BadSafetensors;
++                            }
++                            const k2_val = @divExact(last_dim.integer, 8);
++                            if (k2_val < 2 or k2_val > 16) return error.UnsupportedExl3K2;
++                            ex.lin.exl3_trellis = gpu;
++                            ex.lin.exl3_k2 = @intCast(k2_val);
++                        },
++                        .suh => ex.lin.exl3_suh = gpu,
++                        .svh => ex.lin.exl3_svh = gpu,
++                    }
++                },
+                 .exl3_expert => |ex| {
+                     const hidden_e: usize = eng.cfg.moe.expert_hidden_dim;
+                     const latent: usize = eng.cfg.moe.expert_latent_dim;
+@@ -280,3 +338,40 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+     }
+     try finalizeExl3Tables(eng);
+ }
++
++fn copyRouterBiasesToHost(a: std.mem.Allocator, moe: *types.MoeWeights, raw: []const u8, dtype: []const u8) !void {
++    if (moe.host_router_biases.len > 0) a.free(moe.host_router_biases);
++    if (std.mem.eql(u8, dtype, "F32")) {
++        if (raw.len % 4 != 0) return error.BadSafetensors;
++        const count = raw.len / 4;
++        const out = try a.alloc(f32, count);
++        for (0..count) |i| {
++            out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
++        }
++        moe.host_router_biases = out;
++    } else if (std.mem.eql(u8, dtype, "BF16")) {
++        if (raw.len % 2 != 0) return error.BadSafetensors;
++        const count = raw.len / 2;
++        const out = try a.alloc(f32, count);
++        for (0..count) |i| {
++            const bits = @as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16;
++            out[i] = @bitCast(bits);
++        }
++        moe.host_router_biases = out;
++    } else {
++        return error.BadSafetensors;
++    }
++}
++
++test "mistral5 cuda_loader: pruned expert K2==0 router_biases invariant" {
++    const ok_w1 = [_]i32{ 4, 0, 3 };
++    const ok_w2 = [_]i32{ 4, 0, 4 };
++    const masked = [_]f32{ 0.1, -1.0e30, -0.2 };
++    try validatePrunedExperts(&ok_w1, &ok_w2, &masked);
++
++    const unmasked = [_]f32{ 0.1, 0.0, -0.2 };
++    try std.testing.expectError(error.UnmaskedPrunedExpert, validatePrunedExperts(&ok_w1, &ok_w2, &unmasked));
++
++    const half_w2 = [_]i32{ 4, 4, 4 };
++    try std.testing.expectError(error.HalfPrunedExpert, validatePrunedExperts(&ok_w1, &half_w2, &masked));
++}
+diff --git a/zig/src/families/mistral5/cuda_steps.zig b/zig/src/families/mistral5/cuda_steps.zig
+index e7c1dcff..d72c1fff 100644
+--- a/zig/src/families/mistral5/cuda_steps.zig
++++ b/zig/src/families/mistral5/cuda_steps.zig
+@@ -1,13 +1,26 @@
+ //! Mistral 5 Flash 92L / Nano 72L per-layer CUDA launch steps (GDP-3, 450K Sparse MQA + DSA, EXL3/MXFP4 MoE, MTP3).
+ const std = @import("std");
+ const cuda_api = @import("cuda_api.zig");
++const mtp_mod = @import("mtp.zig");
+ const types = @import("cuda_types.zig");
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ 
++pub const MtpVerifyResult = mtp_mod.VerifyOutcome;
++
+ pub fn recordStep(self: anytype, slot: usize, compute_logits: bool) !void {
+     const dim: i32 = @intCast(self.cfg.dim);
+     const sl = &self.slots[slot];
+-    {
++    if (self.tok_embed_qweight != 0 and self.tok_embed_scale != 0) {
++        var pqw = self.tok_embed_qweight;
++        var psc = self.tok_embed_scale;
++        var p_vis = self.vision_override;
++        var p_st = self.streams;
++        var p_meta = self.d_step_meta;
++        var nres: i32 = @intCast(self.cfg.wide_residual.num_residuals);
++        var d = dim;
++        var args = [_]?*anyopaque{ &pqw, &psc, &p_vis, &p_st, &p_meta, &nres, &d };
++        try self.cuda.launchOn(self.stream, self.k.embed_init_q8_indirect, .{ (self.cfg.dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    } else {
+         var p_emb = self.tok_embeddings;
+         var p_vis = self.vision_override;
+         var p_st = self.streams;
+@@ -181,11 +194,12 @@ pub fn recordSparseMqa(self: anytype, m: *const types.SparseMqaWeights, mc: *con
+         var pmeta = self.d_step_meta;
+         var spos: i32 = 0;
+         var rows: i32 = 1;
++        var sstride: i32 = @intCast(self.max_seq);
+         var pih = idx_h;
+         var pid = idx_d;
+         var ptk: i32 = @intCast(self.cfg.dsa.topk);
+         var ind: i32 = 1;
+-        var args = [_]?*anyopaque{ &pqi, &pw, &pkic, &pkis, &pscr, &ptopk, &pmeta, &spos, &rows, &pih, &pid, &ptk, &ind };
++        var args = [_]?*anyopaque{ &pqi, &pw, &pkic, &pkis, &pscr, &ptopk, &pmeta, &spos, &rows, &sstride, &pih, &pid, &ptk, &ind };
+         try self.cuda.launchOn(self.stream, self.k.dsa_indexer_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+     {
+@@ -329,8 +343,18 @@ pub fn forwardMtpDraft(self: anytype, slot: usize, next_token_id: u32, pos: u32)
+     const meta = [4]i32{ @intCast(next_token_id), @intCast(pos), @intCast(pos + 1), 0 };
+     try self.cuda.htodAsync(self.d_step_meta, std.mem.asBytes(&meta), self.stream);
+ 
+-    const tok_off = @as(u64, next_token_id) * @as(u64, self.cfg.dim) * 2;
+-    try self.cuda.dtodAsync(self.mtp_embed_buf, self.tok_embeddings + tok_off, self.cfg.dim * 2, self.stream);
++    if (self.tok_embed_qweight != 0 and self.tok_embed_scale != 0) {
++        var pqw = self.tok_embed_qweight;
++        var psc = self.tok_embed_scale;
++        var po = self.mtp_embed_buf;
++        var ptid: i32 = @intCast(next_token_id);
++        var pd = dim;
++        var args = [_]?*anyopaque{ &pqw, &psc, &po, &ptid, &pd };
++        try self.cuda.launchOn(self.stream, self.k.embed_lookup_q8, .{ (self.cfg.dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    } else {
++        const tok_off = @as(u64, next_token_id) * @as(u64, self.cfg.dim) * 2;
++        try self.cuda.dtodAsync(self.mtp_embed_buf, self.tok_embeddings + tok_off, self.cfg.dim * 2, self.stream);
++    }
+     if (self.mtp.norm_e != 0 and self.mtp.norm_h != 0) {
+         try self.rmsNorm(self.mtp_embed_buf, self.mtp.norm_e, self.mtp_embed_buf, dim);
+         try self.rmsNorm(self.norm_buf, self.mtp.norm_h, self.mtp_hidden_buf, dim);
+@@ -381,3 +405,47 @@ pub fn forwardMtpDraft(self: anytype, slot: usize, next_token_id: u32, pos: u32)
+     try self.cuda.syncStream(self.stream);
+     return @intCast(draft_id);
+ }
++
++/// Verifies up to `max_mtp_depth` greedy drafts with per-step GDP snapshots and `tf_ml5_gdp_rollback`.
++pub fn verifyMtpDrafts(self: anytype, slot: usize, committed_token: u32, drafts: []const u32, start_pos: u32) !MtpVerifyResult {
++    if (!self.mtp.enabled) return error.MtpNotEnabled;
++    if (drafts.len == 0 or drafts.len > mtp_mod.max_mtp_depth) return error.InvalidMtpDepth;
++
++    const sl = &self.slots[slot];
++    const q_bytes: usize = self.cfg.gdp.n_qk_heads * self.cfg.gdp.qk_head_dim * 3 * 2;
++    const k_bytes: usize = q_bytes * self.cfg.gdp.num_householder;
++    const v_bytes: usize = self.cfg.gdp.n_v_heads * self.cfg.gdp.v_head_dim * self.cfg.gdp.num_householder * 3 * 2;
++    const s_elems: usize = @as(usize, self.cfg.gdp.n_qk_heads) * self.cfg.gdp.qk_head_dim * self.cfg.gdp.v_head_dim;
++    const s_bytes: usize = s_elems * 4;
++
++    var verified: [mtp_mod.max_mtp_depth + 1]u32 = undefined;
++    for (0..drafts.len + 1) |step_i| {
++        const tok = if (step_i == 0) committed_token else drafts[step_i - 1];
++        verified[step_i] = try self.forwardTokenSlot(slot, tok, start_pos + @as(u32, @intCast(step_i)), null, true, 0.0, 1.0, 0.0, null);
++        for (sl.gdp_states) |st| {
++            try self.cuda.dtodAsync(st.rollback.s_mat_snaps + step_i * s_bytes, st.s_mat, s_bytes, self.stream);
++            try self.cuda.dtodAsync(st.rollback.q_conv_snaps + step_i * q_bytes, st.q_conv, q_bytes, self.stream);
++            try self.cuda.dtodAsync(st.rollback.k_conv_snaps + step_i * k_bytes, st.k_conv, k_bytes, self.stream);
++            try self.cuda.dtodAsync(st.rollback.v_conv_snaps + step_i * v_bytes, st.v_conv, v_bytes, self.stream);
++        }
++    }
++
++    const outcome = mtp_mod.verifyGreedyDrafts(drafts, verified[0 .. drafts.len + 1]);
++    if (outcome.accepted_drafts < drafts.len) {
++        const keep_slot: usize = outcome.accepted_drafts;
++        for (sl.gdp_states) |st| {
++            var p_snaps = st.rollback.s_mat_snaps;
++            var p_dst = st.s_mat;
++            var p_slot: i32 = @intCast(keep_slot);
++            var p_ne: i64 = @intCast(s_elems);
++            var args = [_]?*anyopaque{ &p_snaps, &p_dst, &p_slot, &p_ne };
++            const grid_x: u32 = @intCast(@divTrunc(s_elems + 255, 256));
++            try self.cuda.launchOn(self.stream, self.k.gdp_rollback, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++            try self.cuda.dtodAsync(st.q_conv, st.rollback.q_conv_snaps + keep_slot * q_bytes, q_bytes, self.stream);
++            try self.cuda.dtodAsync(st.k_conv, st.rollback.k_conv_snaps + keep_slot * k_bytes, k_bytes, self.stream);
++            try self.cuda.dtodAsync(st.v_conv, st.rollback.v_conv_snaps + keep_slot * v_bytes, v_bytes, self.stream);
++        }
++        try self.cuda.syncStream(self.stream);
++    }
++    return outcome;
++}
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index a84bf903..ffa216da 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -11,6 +11,36 @@ const CUfunction = cuda_api.CUfunction;
+ pub const Fp8Linear = struct {
+     w: CUdeviceptr = 0,
+     scale: CUdeviceptr = 0,
++    exl3_trellis: CUdeviceptr = 0,
++    exl3_suh: CUdeviceptr = 0,
++    exl3_svh: CUdeviceptr = 0,
++    exl3_k2: u8 = 0,
++};
++
++pub const Exl3RotInArgs = extern struct {
++    x: CUdeviceptr,
++    suh: CUdeviceptr,
++    xh: CUdeviceptr,
++    x_dtype: i32,
++    m: i32,
++    k: i32,
++};
++
++pub const Exl3LinearArgs = extern struct {
++    xh: CUdeviceptr,
++    t: CUdeviceptr,
++    stride_k: i64,
++    stride_nb: i64,
++    svh: CUdeviceptr,
++    bias: CUdeviceptr,
++    y: CUdeviceptr,
++    z: CUdeviceptr,
++    counters: CUdeviceptr,
++    y_dtype: i32,
++    n: i32,
++    sk: i32,
++    m: i32,
++    k: i32,
+ };
+ 
+ pub const Exl3ExpertTable = struct {
+@@ -33,6 +63,8 @@ pub const Kernels = struct {
+     mod: cuda_api.CUmodule,
+     embed_init_indirect: CUfunction,
+     embed_init_rows: CUfunction,
++    embed_init_q8_indirect: CUfunction,
++    embed_lookup_q8: CUfunction,
+     wide_read_rms_norm: CUfunction,
+     wide_write: CUfunction,
+     rms_norm: CUfunction,
+@@ -57,6 +89,8 @@ pub const Kernels = struct {
+     exl3_moe_rot_in: ?CUfunction = null,
+     exl3_moe_w1_relu2: ?CUfunction = null,
+     exl3_moe_w2_accum: ?CUfunction = null,
++    exl3_rot_in: ?CUfunction = null,
++    exl3_linear_fns: [17]?CUfunction = @splat(null),
+     kv_write_fp8_indirect: CUfunction,
+     kv_write_fp8_rows: CUfunction,
+     dsa_indexer_topk: CUfunction,
+@@ -72,6 +106,8 @@ pub const Kernels = struct {
+             .mod = mod,
+             .embed_init_indirect = try c.getFn(mod, "tf_ml5_embed_init_indirect"),
+             .embed_init_rows = try c.getFn(mod, "tf_ml5_embed_init_rows"),
++            .embed_init_q8_indirect = try c.getFn(mod, "tf_ml5_embed_init_q8_indirect"),
++            .embed_lookup_q8 = try c.getFn(mod, "tf_ml5_embed_lookup_q8"),
+             .wide_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_rms_norm"),
+             .wide_write = try c.getFn(mod, "tf_ml5_wide_write"),
+             .rms_norm = try c.getFn(mod, "tf_ml5_rms_norm"),
+@@ -96,6 +132,8 @@ pub const Kernels = struct {
+             .exl3_moe_rot_in = c.getOptionalFn(mod, "tf_ml5_exl3_moe_rot_in"),
+             .exl3_moe_w1_relu2 = c.getOptionalFn(mod, "tf_ml5_exl3_moe_w1_relu2"),
+             .exl3_moe_w2_accum = c.getOptionalFn(mod, "tf_ml5_exl3_moe_w2_accum"),
++            .exl3_rot_in = c.getOptionalFn(mod, "tf_exl3_rot_in"),
++            .exl3_linear_fns = resolveExl3DenseFns(c, mod),
+             .kv_write_fp8_indirect = try c.getFn(mod, "tf_ml5_kv_write_fp8_indirect"),
+             .kv_write_fp8_rows = try c.getFn(mod, "tf_ml5_kv_write_fp8_rows"),
+             .dsa_indexer_topk = try c.getFn(mod, "tf_ml5_dsa_indexer_topk"),
+@@ -106,8 +144,45 @@ pub const Kernels = struct {
+             .argmax_bf16 = try c.getFn(mod, "tf_ml5_argmax_bf16"),
+         };
+     }
++
++    pub fn loadExl3Experts(self: *Kernels, c: *const Cuda, cubin: []const u8) !void {
++        const mod = try c.loadModule(cubin);
++        if (c.getOptionalFn(mod, "tf_ml5_exl3_moe_rot_in")) |f| self.exl3_moe_rot_in = f;
++        if (c.getOptionalFn(mod, "tf_ml5_exl3_moe_w1_relu2")) |f| self.exl3_moe_w1_relu2 = f;
++        if (c.getOptionalFn(mod, "tf_ml5_exl3_moe_w2_accum")) |f| self.exl3_moe_w2_accum = f;
++    }
++
++    pub fn loadExl3Dense(self: *Kernels, c: *const Cuda, cubin: []const u8) !void {
++        const mod = try c.loadModule(cubin);
++        if (c.getOptionalFn(mod, "tf_exl3_rot_in")) |f| self.exl3_rot_in = f;
++        const fns = resolveExl3DenseFns(c, mod);
++        for (fns, 0..) |maybe_f, i| {
++            if (maybe_f) |f| self.exl3_linear_fns[i] = f;
++        }
++    }
++
++    pub fn loadGdpOverrides(self: *Kernels, c: *const Cuda, cubin: []const u8) !void {
++        const mod = try c.loadModule(cubin);
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_conv1d_silu")) |f| self.gdp_conv1d_silu = f;
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_conv1d_silu_rows")) |f| self.gdp_conv1d_silu_rows = f;
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_log_decay")) |f| self.gdp_log_decay = f;
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_decode")) |f| self.gdp_decode = f;
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_prefill_chunk")) |f| self.gdp_prefill_chunk = f;
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_rollback")) |f| self.gdp_rollback = f;
++        if (c.getOptionalFn(mod, "tf_ml5_gdp_gated_rms_norm")) |f| self.gdp_gated_rms_norm = f;
++    }
+ };
+ 
++fn resolveExl3DenseFns(c: *const Cuda, mod: cuda_api.CUmodule) [17]?CUfunction {
++    var out: [17]?CUfunction = @splat(null);
++    const k2_list = [_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16 };
++    inline for (k2_list) |k2| {
++        const sym = std.fmt.comptimePrint("tf_exl3_linear_{d}_2_4", .{k2});
++        out[k2] = c.getOptionalFn(mod, sym);
++    }
++    return out;
++}
++
+ pub const WideConnWeights = struct {
+     read_logit: CUdeviceptr = 0,
+     write_logit: CUdeviceptr = 0,
+@@ -164,6 +239,7 @@ pub const MoeWeights = struct {
+     w2_codes: CUdeviceptr = 0,
+     w2_scales: CUdeviceptr = 0,
+     exl3: Exl3ExpertTable = .{},
++    host_router_biases: []f32 = &.{},
+ };
+ 
+ pub const MtpWeights = struct {
+@@ -224,13 +300,31 @@ pub const Exl3SlotTarget = struct {
+     kind: enum { trellis, suh, svh },
+ };
+ 
++pub const Exl3LinearTarget = struct {
++    lin: *Fp8Linear,
++    kind: enum { trellis, suh, svh },
++};
++
+ pub const Target = union(enum) {
+     alloc_into: *CUdeviceptr,
+     copy_at: CUdeviceptr,
+     quant_fp8: *Fp8Linear,
++    exl3_linear: Exl3LinearTarget,
+     exl3_expert: Exl3SlotTarget,
++    router_biases: *MoeWeights,
+ };
+ 
++pub fn matchLinear(lin: *Fp8Linear, sub: []const u8, prefix: []const u8) ?Target {
++    if (!std.mem.startsWith(u8, sub, prefix)) return null;
++    if (sub.len <= prefix.len or sub[prefix.len] != '.') return null;
++    const suffix = sub[prefix.len + 1 ..];
++    if (std.mem.eql(u8, suffix, "weight")) return .{ .quant_fp8 = lin };
++    if (std.mem.eql(u8, suffix, "trellis")) return .{ .exl3_linear = .{ .lin = lin, .kind = .trellis } };
++    if (std.mem.eql(u8, suffix, "suh")) return .{ .exl3_linear = .{ .lin = lin, .kind = .suh } };
++    if (std.mem.eql(u8, suffix, "svh")) return .{ .exl3_linear = .{ .lin = lin, .kind = .svh } };
++    return null;
++}
++
+ pub fn resolveLayerTarget(
+     cfg: *const config_mod.Config,
+     fmt: weights_mod.ExpertFormat,
+@@ -258,8 +352,8 @@ pub fn resolveLayerTarget(
+     if (std.mem.eql(u8, sub, "ffn_connection.writer.discount.retention_logit")) return .{ .alloc_into = &l.ffn_conn.retention_logit };
+ 
+     if (l.spec.ffn == .dense_ffn) {
+-        if (std.mem.eql(u8, sub, "ffn.ffn.w1.weight")) return .{ .quant_fp8 = &l.dense_ffn.w1 };
+-        if (std.mem.eql(u8, sub, "ffn.ffn.w2.weight")) return .{ .quant_fp8 = &l.dense_ffn.w2 };
++        if (matchLinear(&l.dense_ffn.w1, sub, "ffn.ffn.w1")) |t| return t;
++        if (matchLinear(&l.dense_ffn.w2, sub, "ffn.ffn.w2")) |t| return t;
+     } else if (l.spec.ffn == .moe) {
+         if (resolveMoeDenseTarget(&l.moe, sub)) |t| return t;
+     }
+@@ -274,7 +368,7 @@ pub fn resolveMtpTarget(
+ ) ?Target {
+     if (std.mem.eql(u8, name, "mtp_norm_e.weight")) return .{ .alloc_into = &mtp.norm_e };
+     if (std.mem.eql(u8, name, "mtp_norm_h.weight")) return .{ .alloc_into = &mtp.norm_h };
+-    if (std.mem.eql(u8, name, "mtp_linear.weight")) return .{ .quant_fp8 = &mtp.linear };
++    if (matchLinear(&mtp.linear, name, "mtp_linear")) |t| return t;
+     if (std.mem.eql(u8, name, "mtp_norm.weight")) return .{ .alloc_into = &mtp.norm };
+     if (!std.mem.startsWith(u8, name, "mtp_layers.0.")) return null;
+     const sub = name["mtp_layers.0.".len..];
+@@ -317,11 +411,11 @@ fn resolveExpertTarget(
+ }
+ 
+ fn resolveGdpTarget(g: *GdpWeights, sub: []const u8) ?Target {
+-    if (std.mem.eql(u8, sub, "attention.wq.weight")) return .{ .quant_fp8 = &g.wq };
+-    if (std.mem.eql(u8, sub, "attention.wk.weight")) return .{ .quant_fp8 = &g.wk };
+-    if (std.mem.eql(u8, sub, "attention.wv.weight")) return .{ .quant_fp8 = &g.wv };
+-    if (std.mem.eql(u8, sub, "attention.wo_gate.weight")) return .{ .quant_fp8 = &g.wo_gate };
+-    if (std.mem.eql(u8, sub, "attention.wo.weight")) return .{ .quant_fp8 = &g.wo };
++    if (matchLinear(&g.wq, sub, "attention.wq")) |t| return t;
++    if (matchLinear(&g.wk, sub, "attention.wk")) |t| return t;
++    if (matchLinear(&g.wv, sub, "attention.wv")) |t| return t;
++    if (matchLinear(&g.wo_gate, sub, "attention.wo_gate")) |t| return t;
++    if (matchLinear(&g.wo, sub, "attention.wo")) |t| return t;
+     if (std.mem.eql(u8, sub, "attention.w_decay.weight")) return .{ .alloc_into = &g.w_decay };
+     if (std.mem.eql(u8, sub, "attention.w_beta.weight")) return .{ .alloc_into = &g.w_beta };
+     if (std.mem.eql(u8, sub, "attention.q_conv1d.weight")) return .{ .alloc_into = &g.q_conv1d };
+@@ -334,13 +428,13 @@ fn resolveGdpTarget(g: *GdpWeights, sub: []const u8) ?Target {
+ }
+ 
+ fn resolveMqaTarget(m: *SparseMqaWeights, sub: []const u8) ?Target {
+-    if (std.mem.eql(u8, sub, "attention.wq.weight")) return .{ .quant_fp8 = &m.wq };
+-    if (std.mem.eql(u8, sub, "attention.wk.weight")) return .{ .quant_fp8 = &m.wk };
+-    if (std.mem.eql(u8, sub, "attention.wv.weight")) return .{ .quant_fp8 = &m.wv };
+-    if (std.mem.eql(u8, sub, "attention.wo.weight")) return .{ .quant_fp8 = &m.wo };
++    if (matchLinear(&m.wq, sub, "attention.wq")) |t| return t;
++    if (matchLinear(&m.wk, sub, "attention.wk")) |t| return t;
++    if (matchLinear(&m.wv, sub, "attention.wv")) |t| return t;
++    if (matchLinear(&m.wo, sub, "attention.wo")) |t| return t;
+     if (std.mem.eql(u8, sub, "attention.indexer.q_input_norm.weight")) return .{ .alloc_into = &m.idx_q_norm_w };
+     if (std.mem.eql(u8, sub, "attention.indexer.q_input_norm.bias")) return .{ .alloc_into = &m.idx_q_norm_b };
+-    if (std.mem.eql(u8, sub, "attention.indexer.wq_b.weight")) return .{ .quant_fp8 = &m.idx_wq_b };
++    if (matchLinear(&m.idx_wq_b, sub, "attention.indexer.wq_b")) |t| return t;
+     if (std.mem.eql(u8, sub, "attention.indexer.wk.weight")) return .{ .alloc_into = &m.idx_wk };
+     if (std.mem.eql(u8, sub, "attention.indexer.k_norm.weight")) return .{ .alloc_into = &m.idx_k_norm_w };
+     if (std.mem.eql(u8, sub, "attention.indexer.k_norm.bias")) return .{ .alloc_into = &m.idx_k_norm_b };
+@@ -352,12 +446,12 @@ fn resolveMoeDenseTarget(m: *MoeWeights, sub: []const u8) ?Target {
+     if (std.mem.eql(u8, sub, "shortcut_moe_reader.read_logit")) return .{ .alloc_into = &m.shortcut_read_logit };
+     if (std.mem.eql(u8, sub, "shortcut_moe_pre_norm.weight")) return .{ .alloc_into = &m.shortcut_pre_norm };
+     if (std.mem.eql(u8, sub, "gate.weight")) return .{ .alloc_into = &m.gate };
+-    if (std.mem.eql(u8, sub, "router_biases")) return .{ .alloc_into = &m.router_biases };
+-    if (std.mem.eql(u8, sub, "routed_expert_down_proj.weight")) return .{ .quant_fp8 = &m.down_proj };
++    if (std.mem.eql(u8, sub, "router_biases")) return .{ .router_biases = m };
++    if (matchLinear(&m.down_proj, sub, "routed_expert_down_proj")) |t| return t;
+     if (std.mem.eql(u8, sub, "routed_expert_norm.weight")) return .{ .alloc_into = &m.expert_norm };
+-    if (std.mem.eql(u8, sub, "routed_expert_up_proj.weight")) return .{ .quant_fp8 = &m.up_proj };
+-    if (std.mem.eql(u8, sub, "shared_experts.w1.weight")) return .{ .quant_fp8 = &m.shared_w1 };
+-    if (std.mem.eql(u8, sub, "shared_experts.w2.weight")) return .{ .quant_fp8 = &m.shared_w2 };
++    if (matchLinear(&m.up_proj, sub, "routed_expert_up_proj")) |t| return t;
++    if (matchLinear(&m.shared_w1, sub, "shared_experts.w1")) |t| return t;
++    if (matchLinear(&m.shared_w2, sub, "shared_experts.w2")) |t| return t;
+     return null;
+ }
+ 
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index a1149917..041ab217 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -21,4 +21,5 @@ test {
+     _ = vision;
+     _ = mtp;
+     _ = cuda_types;
++    _ = cuda_loader;
+ }
+diff --git a/zig/src/families/mistral5/vision.zig b/zig/src/families/mistral5/vision.zig
+index 6dddbf57..5f690c49 100644
+--- a/zig/src/families/mistral5/vision.zig
++++ b/zig/src/families/mistral5/vision.zig
+@@ -90,6 +90,7 @@ pub fn parseRpcReplyHeader(a: Allocator, hdr_json: []const u8, blob_len: usize,
+         if (rows != llm_h * llm_w) return error.BadVisionGrid;
+         const hash: u64 = if (item.object.get("hash")) |hv| switch (hv) {
+             .integer => |iv| @bitCast(iv),
++            .number_string => |s| std.fmt.parseInt(u64, s, 10) catch 0,
+             else => 0,
+         } else 0;
+         try out.append(a, .{ .rows = rows, .grid = .{ .merged_rows = llm_h, .merged_cols = llm_w }, .hash = hash });
+@@ -219,12 +220,13 @@ test "mistral5 vision: RPC framing, reply parsing, data-URL extraction, and row
+     defer a.free(req);
+     try std.testing.expectEqualStrings("{\"images\":[{\"data\":\"iVBORw0KGgo=\"}],\"max_rows\":4096}", req);
+ 
+-    // 2x3 merged grid = 6 visual rows, dim = 5632 -> 6 * 5632 * 2 = 67584 bytes.
+-    const hdr = "{\"ok\":true,\"images\":[{\"rows\":6,\"hash\":12345,\"grid\":[4,6,2,3],\"ms\":12.5,\"bytes\":64}]}";
++    // 2x3 merged grid = 6 visual rows, dim = 5632 -> 6 * 5632 * 2 = 67584 bytes (u64 hash >= 2^63).
++    const hdr = "{\"ok\":true,\"images\":[{\"rows\":6,\"hash\":18446744073709551615,\"grid\":[4,6,2,3],\"ms\":12.5,\"bytes\":64}]}";
+     const imgs = try parseRpcReplyHeader(a, hdr, 6 * 5632 * 2, 5632);
+     defer a.free(imgs);
+     try std.testing.expectEqual(@as(usize, 1), imgs.len);
+     try std.testing.expectEqual(@as(u32, 6), imgs[0].rows);
++    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), imgs[0].hash);
+ 
+     var prompt_ids: std.ArrayList(u32) = .empty;
+     defer prompt_ids.deinit(a);
