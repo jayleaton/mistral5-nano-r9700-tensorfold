@@ -59,7 +59,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         self.assertEqual(recipe.kit_rev, KIT_REV)
         self.assertEqual(recipe.model, "mistralai/NemoChonk-Nano-95B-A7B-Preview")
         self.assertEqual(recipe.model_type, "mistral5")
-        self.assertEqual(recipe.format, "exl3-int8")
+        self.assertEqual(recipe.format, "exl3-tiered")
         self.assertEqual(recipe.ships, ("default",))
         self.assertEqual(recipe.engines["hip"].rev, ENGINE_REV)
         self.assertEqual(recipe.engines["hip"].tree, ENGINE_TREE)
@@ -108,7 +108,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         )
         self.assertIn("prefill_cells", ev)
         self.assertIn("decode_x1_cells", ev)
-        self.assertAlmostEqual(ev["decode_x1_cells"]["decode.code.x1"], 69.0, delta=0.5)
+        self.assertAlmostEqual(ev["decode_x1_cells"]["decode.code.x1"], 69.8, delta=0.5)
 
     def test_readmes_pass_c13_roofline_check(self) -> None:
         for path in (

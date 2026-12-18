@@ -393,16 +393,17 @@ def _load_vision_state_dict(model_dir: Path) -> dict[str, Any]:
                     sd[key] = fh.get_tensor(key)
         return sd
 
-    idx_path = model_dir / "consolidated.safetensors.index.json"
-    if idx_path.is_file():
-        weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
-        want = [k for k in weight_map if k.startswith(VISION_TENSOR_PREFIXES)]
-        for shard_name in sorted({weight_map[k] for k in want}):
-            with safe_open(str(model_dir / shard_name), framework="pt", device="cpu") as fh:
-                for key in want:
-                    if weight_map[key] == shard_name:
-                        sd[key] = fh.get_tensor(key)
-        return sd
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        idx_path = model_dir / index_name
+        if idx_path.is_file():
+            weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+            want = [k for k in weight_map if k.startswith(VISION_TENSOR_PREFIXES)]
+            for shard_name in sorted({weight_map[k] for k in want}):
+                with safe_open(str(model_dir / shard_name), framework="pt", device="cpu") as fh:
+                    for key in want:
+                        if weight_map[key] == shard_name:
+                            sd[key] = fh.get_tensor(key)
+            return sd
 
     single = model_dir / "consolidated.safetensors"
     if single.is_file():
@@ -413,7 +414,7 @@ def _load_vision_state_dict(model_dir: Path) -> dict[str, Any]:
         return sd
 
     raise FileNotFoundError(
-        f"no vision.safetensors, consolidated.safetensors.index.json, or consolidated.safetensors in {model_dir}"
+        f"no vision.safetensors, model/consolidated safetensors index, or consolidated.safetensors in {model_dir}"
     )
 
 

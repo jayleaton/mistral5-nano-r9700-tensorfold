@@ -25,7 +25,7 @@ All throughput numbers below are derived from exact `params.json` / safetensors 
 
 | Target | Quant & Placement | Active Read/Tok (GB, ESTIMATE) | Plain DRAM Roof (tok/s, ESTIMATE) | MTP3 Roof (tok/s, ESTIMATE) | % of roof | Status |
 |---|---|---:|---:|---:|---|---|
-| `2× AMD R9700` (`gfx1201`, TP2, 300 W/card) | All-VRAM `EXL3-INT8` (`3.25 bpw` routed + `Q6` trunk + `int8_w32` head + MTP3, `~40.0 GiB` VRAM; Pixtral on CPU sidecar) | `4.36` (`2.18`/rank) | `289.8` (`236.9` w/ TP2 P2P) | `415.8` code / `338.8` chat (TP2 sys floor) | pending (measured-pending) | ESTIMATE |
+| `2× AMD R9700` (`gfx1201`, TP2, 300 W/card) | All-VRAM `exl3-tiered` (`mistral5-exl3-v1`: integer-K2 `~3.70 bpw` routed + `6–8 bpw` trunk/head + MTP3, `~43–44.5 GiB` VRAM; Pixtral on CPU sidecar) | `4.41` (`2.20`/rank) | `286.6` (`234.7` w/ TP2 P2P) | `411.5` code / `335.3` chat (TP2 sys floor) | pending (measured-pending) | ESTIMATE |
 
 ## Repository Layout
 

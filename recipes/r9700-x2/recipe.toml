@@ -5,7 +5,7 @@
 name = "mistral5-nano-r9700-x2"
 model = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 model_type = "mistral5"
-format = "exl3-int8"
+format = "exl3-tiered"
 ships = ["default"]
 served_name = "mistral5-nano"
 port = 8080
@@ -30,7 +30,7 @@ steps = [
 outputs = ["zig-out/native-hip/bin/tensorfold-native"]
 
 [model]
-quant = "exl3-int8"
+quant = "exl3-tiered"
 params_b = 95.2
 active_params_b = 5.95
 modalities = ["text", "image"]
@@ -50,43 +50,43 @@ divisible_by = { q_heads = "tp", gdn_value_heads = "tp", gdn_key_heads = "tp", e
 replicate = ["kv_heads"]
 
 [model.roofline]
-# Exact metadata-derived active FLOPs/tok (10.293 GFLOP linear + 0.302 DSA @ 8K) and EXL3-INT8 decode bytes
-# (3.25 bpw routed experts + 6.0 bpw trunk + int8_w32 lm_head = 4.36 GB/tok across TP2).
+# Exact metadata-derived active FLOPs/tok (10.293 GFLOP linear + 0.302 DSA @ 8K) and mistral5-exl3-v1 decode bytes
+# (~3.70 bpw integer-K2 routed experts + 6-8 bpw EXL3 trunk/lm_head = 4.41 GB/tok across TP2).
 prefill_fp8_gflops_per_tok = 10.6
-decode_active_bytes_gb = 4.36
+decode_active_bytes_gb = 4.41
 
 [model.roofline.families.gdp_proj]
 label = "GDP-3 linear-attn projections (32L)"
 flops_per_tok_gflop = 3.945
-bytes_per_tok_mb = 1482.0
+bytes_per_tok_mb = 1479.0
 precision = "fp8"
 bound = "dram"
 
 [model.roofline.families.routed_moe]
-label = "Latent-768 routed MoE (28L, top-10/512 EXL3-INT8)"
+label = "Latent-768 routed MoE (28L, top-10/512 integer-K2 EXL3)"
 flops_per_tok_gflop = 3.523
-bytes_per_tok_mb = 721.0
+bytes_per_tok_mb = 815.0
 precision = "fp8"
 bound = "dram"
 
 [model.roofline.families.shared_dense]
 label = "Shared experts (28L) + Dense FFNs (4L) + Latent/Router"
 flops_per_tok_gflop = 2.365
-bytes_per_tok_mb = 1109.0
+bytes_per_tok_mb = 1096.0
 precision = "fp8"
 bound = "dram"
 
 [model.roofline.families.dsa_mqa]
 label = "DSA Sparse MQA + FP8 Lightning Indexer (8L)"
 flops_per_tok_gflop = 0.762
-bytes_per_tok_mb = 193.0
+bytes_per_tok_mb = 214.0
 precision = "fp8"
 bound = "dram"
 
 [model.roofline.families.lm_head]
-label = "Output unembed (262144 x 3072, int8_w32)"
+label = "Output unembed (262144 x 3072, EXL3 K2=16)"
 flops_per_tok_gflop = 1.611
-bytes_per_tok_mb = 856.0
+bytes_per_tok_mb = 805.0
 precision = "fp8"
 bound = "dram"
 
