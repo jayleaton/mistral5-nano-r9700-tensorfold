@@ -1,0 +1,53 @@
+mistral5-nano-r9700-tensorfold
+Copyright 2026 Jay Leaton
+
+This repository's code, recipes, scripts, and documentation are licensed under
+the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Model and Software Notices
+================================================================================
+
+1. Mistral 5 Nano Preview Weights (mistralai/NemoChonk-Nano-95B-A7B-Preview)
+   Attribution notice: 2026 - Mistral
+   License: Mistral 5 Ecosystem Open-Weight License (modified MIT; see
+   MODEL_LICENSE.md).
+   Source: https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+   Note: Under Section 2 of MODEL_LICENSE.md, Model-as-a-Service (MaaS) hosting
+   or use by organizations with aggregate annual revenue exceeding 1 billion USD
+   requires a separate commercial license from Mistral. Internal testing,
+   evaluation, and benchmarking are exempt under Section 3.
+
+2. Mistral 5 Reference Implementation (mistral/Mistral5-NemoChonk-Preview)
+   License: Apache License, Version 2.0
+   Source: https://github.com/mistral/Mistral5-NemoChonk-Preview
+
+3. TensorFold Inference Engine
+   License: Apache License, Version 2.0
+   Source: https://github.com/ashhart/TensorFold
+   References PR #10229 (Apache-2.0, Mistral 5 Nano Tekken v15 / GDP / DSA /
+   wide-residual / MXFP4) and PR #10355 (Apache-2.0, merged vulkan_tf Nano).
+
+4. tensorfold-recipe-kit
+   License: Apache License, Version 2.0
+   Pinned externally via [kit] rev in recipe.toml (never vendored).
+
+5. ExLlamaV3 (EXL3 Trellis Quantization Format) & Shelf EXL3-INT8 References
+   License: MIT License
+   Sources:
+     - https://github.com/turboderp-org/exllamav3
+     - https://github.com/kusuriya-labs/shelf
+
+6. Radiance (RDNA4 gfx1201 Algorithmic & Architecture Reference)
+   License: Apache License, Version 2.0
+   Sources:
+     - https://codeberg.org/StillDeadcode/radiance
+     - https://github.com/constantix/radiance-nemochonk
+
+7. llama.cpp (Mistral 5 / NemoChonk Reference & Chat Template)
+   License: MIT License
+   Source: https://github.com/ggml-org/llama.cpp
+   References PR #35028 (NemoChonk architecture), PR #35052 (built-in MTP),
+   and PR #35025 (GDP rollback semantics).
+
+No AGPL-3.0-only software or code is included in or derived by this repository.

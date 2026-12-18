@@ -1,0 +1,8 @@
+# Base checkpoint: mistralai/NemoChonk-Nano-95B-A7B-Preview
+# Revision: 734979ee6f2e51b194a223139ce58b00f7a6dde2
+#
+# Verified metadata hashes from the base HF checkpoint; quantized EXL3-INT8 shard
+# SHA-256 entries populate after Track 1 quantization and pack verification.
+71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297  params.json
+27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c  tekken.json
+6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b  LICENSE.md

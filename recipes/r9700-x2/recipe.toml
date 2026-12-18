@@ -1,0 +1,147 @@
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on 2x AMD Radeon AI PRO R9700 (gfx1201, 63.72 GiB TP2).
+# All-VRAM EXL3-INT8 quant (~40 GiB) + 500K (512,000-token) context with NVMe KV offload + Pixtral vision ON by default.
+
+[recipe]
+name = "mistral5-nano-r9700-x2"
+model = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+model_type = "mistral5"
+format = "exl3-int8"
+ships = ["default"]
+served_name = "mistral5-nano"
+port = 8080
+
+[kit]
+rev = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
+testkit = ">=0.1,<1"
+schema = 2
+
+[engine.hip]
+repo = "https://github.com/ashhart/TensorFold.git"
+rev = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
+tree = "dea27f56ad92638a7656ff4fbd7c9a933c026790"
+series = ["patches"]
+
+[engine.hip.build]
+vars = { HIPCC = "/opt/rocm/bin/hipcc", ARCH = "gfx1201", JOBS = "12" }
+executables = ["HIPCC"]
+steps = [
+    ["zig", "build", "native-hip", "hip-kernel-build", "-Dhip=true", "-Dhipcc={HIPCC}", "-Dhip-arch={ARCH}", "-j{JOBS}"],
+]
+outputs = ["zig-out/native-hip/bin/tensorfold-native"]
+
+[model]
+quant = "exl3-int8"
+params_b = 95.2
+active_params_b = 5.95
+modalities = ["text", "image"]
+# Base checkpoint max_position_embeddings is 1,048,576; default serves 500K (512,000) tokens with NVMe KV offload.
+max_context = 512000
+layers = 72
+hidden = 3072
+q_heads = 16
+kv_heads = 1
+gdn_value_heads = 24
+gdn_key_heads = 24
+experts = 512
+vocab = 262144
+
+[model.sharding]
+divisible_by = { q_heads = "tp", gdn_value_heads = "tp", gdn_key_heads = "tp", experts = "tp" }
+replicate = ["kv_heads"]
+
+[model.roofline]
+# Exact metadata-derived active FLOPs/tok (10.293 GFLOP linear + 0.302 DSA @ 8K) and EXL3-INT8 decode bytes
+# (3.25 bpw routed experts + 6.0 bpw trunk + int8_w32 lm_head = 4.36 GB/tok across TP2).
+prefill_fp8_gflops_per_tok = 10.6
+decode_active_bytes_gb = 4.36
+
+[model.roofline.families.gdp_proj]
+label = "GDP-3 linear-attn projections (32L)"
+flops_per_tok_gflop = 3.945
+bytes_per_tok_mb = 1482.0
+precision = "fp8"
+bound = "dram"
+
+[model.roofline.families.routed_moe]
+label = "Latent-768 routed MoE (28L, top-10/512 EXL3-INT8)"
+flops_per_tok_gflop = 3.523
+bytes_per_tok_mb = 721.0
+precision = "fp8"
+bound = "dram"
+
+[model.roofline.families.shared_dense]
+label = "Shared experts (28L) + Dense FFNs (4L) + Latent/Router"
+flops_per_tok_gflop = 2.365
+bytes_per_tok_mb = 1109.0
+precision = "fp8"
+bound = "dram"
+
+[model.roofline.families.dsa_mqa]
+label = "DSA Sparse MQA + FP8 Lightning Indexer (8L)"
+flops_per_tok_gflop = 0.762
+bytes_per_tok_mb = 193.0
+precision = "fp8"
+bound = "dram"
+
+[model.roofline.families.lm_head]
+label = "Output unembed (262144 x 3072, int8_w32)"
+flops_per_tok_gflop = 1.611
+bytes_per_tok_mb = 856.0
+precision = "fp8"
+bound = "dram"
+
+[weights]
+rev = "734979ee6f2e51b194a223139ce58b00f7a6dde2"
+sha256 = "config/weights.sha256"
+
+[hardware]
+profile = "r9700x2"
+
+[topology]
+tp = [2]
+pp = [1]
+
+[gates]
+conformance = "gates/conformance.json"
+hashes = "gates/hashes.json"
+
+[bench]
+cells = [
+    "cold.8192",
+    "cold.32768",
+    "cold.131072",
+    "decode.code.x1",
+    "decode.chat.x1",
+    "decode.code.x16",
+    "decode.chat.x16",
+]
+rounds = 2
+bar = 0.03
+control = true
+
+[betterbench]
+max_model_len = 512000
+passes = 8
+concurrency = [1, 2, 4, 8, 16]
+prefill_depths = [2000, 8000, 16000, 32000, 64000, 131072]
+
+[soak]
+minutes = 30
+workers = 4
+probe_min = 5
+
+[profile.default]
+topology = { tensor = 2 }
+# 500K (512,000-token) context with NVMe KV offload ON by default (2.52 GiB FP8 KV+indexer per full 512K stream)
+# and Pixtral 30-layer vision ON by default via CPU-resident sidecar (0 GiB steady-state GPU VRAM).
+context = 512000
+parallel = 16
+flags = { no-update-check = true, vision = true, prompt-cache-disk = "prompt-cache", mtp-depth = 3 }
+settings = { TF_POLICY = "exl3_int8=on,kv=nvme,kv_host_mib=1536" }
+
+[[switch]]
+name = "TF_POLICY"
+kind = "product"
+reason = "Enable gfx1201 EXL3-INT8 WMMA path and NVMe-backed 500K KV tiering with a 1536 MiB host staging buffer"
+doc = "README.md#configuration-highlights"
+hardware = ["r9700x2"]

@@ -1,0 +1,53 @@
+# Two AMD Radeon AI PRO R9700 cards (32 GiB GDDR6 each, RDNA4, gfx1201) in one host over PCIe.
+[chip]
+arch = "gfx1201"
+gpu = "gfx1201"
+ranks = 2
+max_ranks = 4
+sku = "AMD Radeon AI PRO R9700"
+memory_gib = 31.86
+unified = false
+
+[comm]
+transport = "pcie-p2p"
+numa = "same-node"
+env = {}
+multi_card_env = {}
+
+[memory]
+# Free VRAM floor on the emptiest card.
+floor_gib = 2.0
+gate_gib = "by-recipe"
+drop_caches = true
+
+[nvme]
+path = "prompt-cache"
+capacity_gib = 128
+min_free_gib = 32
+daily_gib = 512
+ram_cache_gib = 16
+read_gbps = 2.5
+
+[thermal]
+# Junction (hotspot) temperature; R9700 throttles near 110 C.
+pause_c = 95
+resume_c = 88
+hard_c = 105
+hard_hold_s = 30
+
+[power]
+# Stock board power limit per card (0 mV offset, stock DPM curve).
+limit_w = 300
+
+[roofline]
+# Per-card ceilings measured via `recipe roofline-probe` on AMD Radeon AI PRO R9700 (300 W stock);
+# `recipe roofline` scales per-card ceilings by `ranks = 2` for TP2 launches.
+source = "measured"
+receipt = "hardware/receipts/roofline-r9700x1.json"
+fp8_tflops = 380.0
+bf16_tflops = 165.0
+dram_gbps = 631.9
+l2_gbps = 7498.4
+
+[bench]
+note = "publish same-host ABBA medians only; asymmetric PCIe slots (e.g. Gen5 x8 + Gen5 x4) cap TP2 prefill collectives below pure silicon compute roofs"

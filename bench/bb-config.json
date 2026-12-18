@@ -1,0 +1,9 @@
+{
+  "runs_per_category": 8,
+  "warmup": 2,
+  "concurrency_levels": [1, 2, 4, 8, 16],
+  "concurrency_requests": 32,
+  "prefill_depths": [2000, 8000, 16000, 32000, 64000, 131072],
+  "prefill_runs": 3,
+  "prefill_warmup": 1
+}

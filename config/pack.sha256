@@ -1,0 +1,4 @@
+# Quantized EXL3-INT8 pack manifest checksums (mistral5_pack.json + shard files).
+# Populated after Track 1 quantization finishes and passes KL/Top-1 + pack integrity gates.
+# Base model revision: mistralai/NemoChonk-Nano-95B-A7B-Preview@734979ee6f2e51b194a223139ce58b00f7a6dde2
+71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297  params.json

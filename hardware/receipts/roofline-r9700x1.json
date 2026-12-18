@@ -1,0 +1,31 @@
+{
+ "schema": 1,
+ "kind": "roofline",
+ "testkit": "0.5.7",
+ "kit": "recipe-kit-0.2.16",
+ "dev": false,
+ "recipe": "r9700x1",
+ "hardware": "r9700x1",
+ "machine": {
+  "gpu_sku": "AMD Radeon AI PRO R9700",
+  "gpu_count": 1,
+  "power_cap_w": 300.0,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "x86_64"
+ },
+ "written": "2026-12-01T15:56:03Z",
+ "mock": false,
+ "ceilings": {
+  "fp8_tflops": 380.0,
+  "bf16_tflops": 165.0,
+  "dram_gbps": 631.9,
+  "l2_gbps": 7498.4
+ },
+ "probe": {
+  "backend": "hip",
+  "device": 0,
+  "gpu_sku": "AMD Radeon AI PRO R9700"
+ }
+}
