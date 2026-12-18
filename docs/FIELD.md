@@ -1,10 +1,10 @@
 # Public Field Scan — Mistral 5 Nano 95B-A7B × 2× AMD R9700 (`gfx1201`)
 
-Scan date: 2026-12-18 (~24 hours after the 2026-12-17 release of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, sha `734979ee6f2e51b194a223139ce58b00f7a6dde2`).
+Scan date: 2026-12-19 (refreshed from 2026-12-18; ~30 hours after the 2026-12-17 release of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, sha `734979ee6f2e51b194a223139ce58b00f7a6dde2`).
 
 ## Key Findings
 
-1. **Public 2× R9700 (`gfx1201`) benchmarks already exist** via Radiance (`constantix/radiance-nemochonk` and `1337Hero/nemochonk-nano-native-radiance`, Apache-2.0): up to **`160.2 tok/s`** greedy MTP3 with a `49,152`-row shortlist draft head (`71.1 tok/s` plain), **`123.8 tok/s`** median BetterBench `--quick` (`IQ8R` trunk), **`5,519 tok/s`** cold 6K prefill, and **`270.7–456 tok/s`** at 8 concurrent streams.
+1. **Public 2× R9700 (`gfx1201`) benchmarks already exist** via Radiance (`constantix/radiance-nemochonk` `d83b1c34` and `1337Hero/nemochonk-nano-native-radiance`, Apache-2.0): up to **`163.4 tok/s`** greedy MTP3 (`150.2 tok/s` BetterBench v1.0 combined: **`153.5` code**, **`137.8` chat**, `172.0` json, `163.6` file_edit; `71.1 tok/s` plain) with a `49,152`-row shortlist + `int8` draft head sidecar, **`6,032 tok/s`** cold 64K prefill (`4096` chunks), **`330.1 tok/s`** at 4 concurrent streams, and **`270.7–456 tok/s`** at 8 concurrent streams (`1337Hero` IQ8R).
 2. **Radiance's native (`58.79 GiB`) and IQ8R (`56.09 GiB`) containers do not fit all-VRAM on 2× 32 GiB R9700**, forcing `placement: expert_tiered` (`13.03 GiB/rank` of experts streaming over PCIe from host RAM).
 3. **`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8` (`3.25bpw`, MIT quantizer in `kusuriya-labs/shelf`)** proves that `EXL3-INT8` (`w1 = 3.0 bpw`, `w2 = 3.5 bpw`, `6.0 bpw` trunk, `int8_w32` embed/head, MTP included) fits in **`39.88 GiB`** (`~20 GiB/card`, `~23.7 GiB` combined headroom on 2× R9700!) with **Mean KLD `0.007221`** and **Top-1 agreement `95.31%`** vs the FP32 oracle.
 
@@ -12,7 +12,7 @@ Scan date: 2026-12-18 (~24 hours after the 2026-12-17 release of `mistralai/Nemo
 
 | Date | Source | Hardware | Engine | Quant | Cold Prefill | Plain Decode | Drafted Decode (MTP3) | Concurrent | License |
 |---|---|---|---|---|---|---|---|---|---|
-| 2026-12-18 | `constantix/radiance-nemochonk` (`ec9bfa04`) | 2× R9700 TP2 | Radiance `mistrallarge5` | Native BF16 + MXFP4 (`58.79 GiB`), vision in RAM | `5,958 tok/s` (`2.3K`) | `71.1 tok/s` (`12.7 ms`) | `137.4` → **`160.2 tok/s`** w/ 49K shortlist (`17.1 ms`) | — | Apache-2.0 |
+| 2026-12-18 | `constantix/radiance-nemochonk` (`d83b1c34`) | 2× R9700 TP2 | Radiance `mistrallarge5` | Native BF16 + MXFP4 (`58.79 GiB`), `expert_tiered`, FP8 KV, vision in RAM | **`6,032 tok/s`** (`64K` med) | `71.1 tok/s` (`12.7 ms`) | **`150.2`** BB v1.0 (`153.5` code, `137.8` chat); **`163.4`** greedy w/ 49K shortlist + int8 head | x4: **`330.1`** | Apache-2.0 |
 | 2026-12-18 | `1337Hero/nemochonk-nano-native-radiance` | 2× R9700 TP2 (300 W) | Radiance PR #1394 | IQ8R trunk + MXFP4 (`56.09 GiB`, `13 GiB/rank` host RAM) | `5,519` (`6K`) / `4,662` (`24K`) / `3,365` (`48K`) | — | **`123.8`** BetterBench med (`119.1` code, `106.0` chat) | x4: `229.7`; x8: `270.7` (`456` PR author 210 W) | Apache-2.0 |
 | 2026-12-18 | Same card (`1337Hero` baseline) | 2× R9700 | `llama.cpp` #35025 (Vulkan) | `Q8_0` trunk + MXFP4 | `557` (`1.5K`) / `536` (`48K`) | — | `76.7 tok/s` med | x8: `69.9` | MIT |
 | 2026-12-18 | `kusuriya-labs/shelf` (`4326dfd8`) | 2× R9700 TP2 | Shelf (native HIP) | `EXL3-INT8` `3.25 bpw` (`39.96 GiB`, `KLD 0.0072`) | pending | pending | pending (Stage 4 MTP3) | pending | MIT |
@@ -32,8 +32,9 @@ Scan date: 2026-12-18 (~24 hours after the 2026-12-17 release of `mistralai/Nemo
 
 ## 3. Upstream Engine Support Summary
 
-- **`ashhart/TensorFold`:** PR #10355 merged (`engines/vulkan_tf/` BF16/MXFP4 Nano); PR #10335 open (Metal Nano); PR #10229 closed draft (CUDA Nano). Root `zig/` HIP `mistral5` TP2 support is tracked in `engine/patches/`.
-- **`ggml-org/llama.cpp`:** #35028 & #35052 merged (Nano + Flash + MTP); #35025 open (GDP replay).
-- **`vllm-project/vllm`:** #75326 (model), #75400 (ROCm `gfx950`), #75369/#75372 (HiSparse KV), #75378 (quantized draft head).
-- **`sgl-project/sglang`:** #59277, #59290, #59396 (MI355X), #59418 (Triton GDP for ROCm).
-- **Drafters:** No external DFlash2 or EAGLE-3 drafter exists yet; built-in 1-layer MoE+DSA MTP (`depth = 3`) + shortlist/quantized draft `lm_head` + copy drafts are the active path.
+- **`ashhart/TensorFold`:** PRs `#10355` & `#10388` merged (`engines/vulkan_tf/` BF16/MXFP4 Nano + tool recovery); `#10403` merged (`mlx_tf` Tekken BPE init + scoped Mistral tools); `#10362` open (`mistral5-cuda` `sm_121a`, `64 tok/s c=1`); `#10335` open (Metal Nano). Root `zig/` HIP `mistral5` TP2 lives in `engine/patches/`.
+- **`ggml-org/llama.cpp`:** `#35028` & `#35052` merged (Nano + Flash + MTP); `#35025` open (GDP replay).
+- **`vllm-project/vllm`:** `#75326` **merged** (2026-12-18 17:29Z); `#75682` open (DGX Spark & RTX Blackwell); `#75400` open (ROCm `gfx950`); `#75369/#75372` (HiSparse KV); `#75378` (quantized draft head).
+- **`sgl-project/sglang`:** `#59462` merged (deployment cookbook); `#59465`, `#59277`, `#59290`, `#59396`, `#59418` open.
+- **`kusuriya-labs/shelf`:** Landed Mistral 5 RotG4 K4V4 KV + MTP FP8 (`5e45575c`), GPU-side Gumbel-Max sampling (`05b68afb`), and EXL3 Prefill MoE + TP2 P2P+WR fusion (`afa46130`).
+- **Drafters:** Still zero external DFlash2 or EAGLE-3 drafters; built-in 1-layer MoE+DSA MTP (`depth = 3`) + `49,152`-row shortlist / quantized draft `lm_head` + copy drafts remain the active path.

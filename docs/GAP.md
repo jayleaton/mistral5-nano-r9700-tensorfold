@@ -10,14 +10,14 @@ All TensorFold HIP rows are **measured-pending** (no fabricated numbers).
 
 | Cell | Ours | Best Public (`2× R9700`) | Silicon Roof (`3.25b+Q6+Q8`) | PCIe Gen5 x4 TP2 Floor | Target |
 |---|---|---|---:|---:|---|
-| `cold.8192` | pending | `5,519` (`6K`) / `5,243` (`12K`) Radiance IQ8R | `52,013 tok/s` (`C=4096`) | `18,310 tok/s` | `12,000–16,000 tok/s` |
-| `cold.32768` | pending | `4,662` (`24K`) / `3,365` (`48K`) Radiance IQ8R | `51,657 tok/s` (`C=4096`) | `18,266 tok/s` | `11,000–15,000 tok/s` |
-| `cold.131072` | pending | *(not published)* | `50,281 tok/s` (`C=4096`) | `18,090 tok/s` | `9,000–13,500 tok/s` |
+| `cold.8192` | pending | `6,032` (`64K` med, Radiance `d83b1c34`); `5,519` (`6K`) / `5,243` (`12K`) IQ8R | `52,013 tok/s` (`C=4096`) | `18,310 tok/s` | `12,000–16,000 tok/s` |
+| `cold.32768` | pending | `6,032` (`64K` med, Radiance `d83b1c34`); `4,662` (`24K`) / `3,365` (`48K`) IQ8R | `51,657 tok/s` (`C=4096`) | `18,266 tok/s` | `11,000–15,000 tok/s` |
+| `cold.131072` | pending | *(not published; `64K` = `6,032` Radiance `d83b1c34`)* | `50,281 tok/s` (`C=4096`) | `18,090 tok/s` | `9,000–13,500 tok/s` |
 | `decode.code.x1` (plain) | pending | `71.1 tok/s` Radiance native | `289.8 tok/s` (`3.45 ms`) | `236.9 tok/s` (`4.22 ms`) | `170–210 tok/s` |
 | `decode.chat.x1` (plain) | pending | `71.1 tok/s` Radiance native | `289.8 tok/s` | `236.9 tok/s` | `170–210 tok/s` |
-| `decode.code.x1.spec` (MTP3) | pending | `160.2 tok/s` Radiance shortlist (`119.1` IQ8R code) | `507.2 tok/s` | `415.8 tok/s` | `260–340 tok/s` |
-| `decode.chat.x1.spec` (MTP3) | pending | `106.0 tok/s` Radiance IQ8R chat (`123.8` med) | `413.3 tok/s` | `338.8 tok/s` | `210–280 tok/s` |
-| `decode.code.x16` | pending | `270.7–456 tok/s` @ x8 Radiance IQ8R | `1,445 tok/s` plain | `1,232 tok/s` plain | `850–1,100 tok/s` |
+| `decode.code.x1.spec` (MTP3) | pending | `163.4` greedy (`71c286c1`); `153.5` BB v1.0 code (`150.2` comb., `d83b1c34`) | `507.2 tok/s` | `415.8 tok/s` | `260–340 tok/s` |
+| `decode.chat.x1.spec` (MTP3) | pending | `137.8` BB v1.0 chat (`150.2` comb., `d83b1c34`); `106.0` IQ8R | `413.3 tok/s` | `338.8 tok/s` | `210–280 tok/s` |
+| `decode.code.x16` | pending | `330.1` @ x4 (`d83b1c34`); `270.7–456` @ x8 IQ8R | `1,445 tok/s` plain | `1,232 tok/s` plain | `850–1,100 tok/s` |
 | `decode.chat.x16` | pending | *(x16 not published)* | `1,445 tok/s` plain | `1,232 tok/s` plain | `750–1,000 tok/s` |
 | `context.500k` (`512K` NVMe KV) | pending | *(262K BF16 KV max, no NVMe offload)* | `2.55 GiB`/stream FP8 KV+idx | `< 1.0 s` warm NVMe restore | 512K cold & warm, vision ON |
 
