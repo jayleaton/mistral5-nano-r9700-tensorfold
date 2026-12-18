@@ -22,12 +22,19 @@ SHA256_LINE = re.compile(r"^[0-9a-f]{64}  \S+$")
 
 
 class BetterBenchAndHygieneTest(unittest.TestCase):
-    def test_bb_config_matches_500k_r9700x2_envelope(self) -> None:
+    def test_bb_config_matches_canonical_betterbench_061_suite(self) -> None:
         cfg = json.loads((REPO_ROOT / "bench" / "bb-config.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["runs_per_category"], 8)
-        self.assertEqual(cfg["warmup"], 2)
+        self.assertEqual(cfg["runs_per_category"], 20)
+        self.assertEqual(cfg["warmup"], 3)
+        self.assertTrue(cfg["unique_nonce"])
         self.assertEqual(cfg["concurrency_levels"], [1, 2, 4, 8, 16])
-        self.assertEqual(cfg["prefill_depths"], [2000, 8000, 16000, 32000, 64000, 131072])
+        self.assertEqual(cfg["concurrency_requests"], 48)
+        self.assertEqual(cfg["prefill_depths"], [2000, 8000, 16000, 32000, 64000, 128000, 250000])
+        self.assertEqual(cfg["prefill_runs"], 8)
+        self.assertEqual(cfg["prefill_warmup"], 2)
+        self.assertAlmostEqual(sum(cfg["weights"].values()), 1.0, places=6)
+        self.assertEqual(cfg["conf"], 0.95)
+        self.assertEqual(cfg["target_mde_pct"], 1.0)
 
     def test_merge_betterbench_dedups_and_loads_in_testkit(self) -> None:
         mock_full = tk_bb.mock_results("mistral5-nano")
@@ -108,7 +115,7 @@ class BetterBenchAndHygieneTest(unittest.TestCase):
             self.assertNotIn("ZZZZZZZZ", masked)
 
     def test_checksum_manifests_are_well_formed(self) -> None:
-        for rel in ("config/weights.sha256", "config/pack.sha256"):
+        for rel in ("config/kusuriya-3.25bpw.sha256", "config/weights.sha256", "config/pack.sha256"):
             lines = [
                 line.strip()
                 for line in (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
@@ -117,6 +124,12 @@ class BetterBenchAndHygieneTest(unittest.TestCase):
             self.assertTrue(lines, f"{rel} has no checksum entries")
             for line in lines:
                 self.assertRegex(line, SHA256_LINE)
+        kusuriya_lines = [
+            line.strip()
+            for line in (REPO_ROOT / "config" / "kusuriya-3.25bpw.sha256").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(len(kusuriya_lines), 11)
 
 
 if __name__ == "__main__":

@@ -21,10 +21,10 @@ The NemoChonk-Nano Pixtral vision tower + patch merger + adapter totals **`1.670
 
 ## Weight Loading Order
 
-`pixtral_sidecar.py` reads `<model>/params.json` and loads the `276` vision tensors lazily on first request (or at startup with `--preload`) from:
-1. `<model>/vision.safetensors` (recommended standalone split file for `mistral5-exl3-v1` packs), else
-2. `<model>/model.safetensors.index.json` or `<model>/consolidated.safetensors.index.json` (reads only shards referenced by vision keys), else
-3. `<model>/consolidated.safetensors`.
+`pixtral_sidecar.py` reads `<model>/params.json` and loads the `276` vision tensors lazily on first request (or at startup with `--preload`) from `--model` first, then optional `--vision-model` (useful when serving text+MTP bring-up packs such as `kusuriya-labs` `3.25bpw` alongside a separate `vision.safetensors` or base checkpoint):
+1. `<dir>/vision.safetensors` (recommended standalone split file for quantized packs), else
+2. `<dir>/model.safetensors.index.json` or `<dir>/consolidated.safetensors.index.json` (reads only shards referenced by vision keys), else
+3. `<dir>/consolidated.safetensors`.
 
 ## Wire Protocol (TCP, Little-Endian Binary Framing)
 

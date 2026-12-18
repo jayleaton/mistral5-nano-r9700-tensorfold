@@ -150,6 +150,11 @@ class PixtralSidecarTest(unittest.TestCase):
         self.assertEqual(opts.device, "cpu")
         self.assertEqual(opts.host, "127.0.0.1")
         self.assertEqual(opts.port, 18950)
+        self.assertIsNone(opts.vision_model)
+
+        opts_vm = sidecar.parse_args(["--model", "/pack", "--vision-model", "/base-vision"])
+        self.assertEqual(opts_vm.model, "/pack")
+        self.assertEqual(opts_vm.vision_model, "/base-vision")
 
     def test_tcp_wire_protocol_lru_cache_and_idle_unload(self) -> None:
         cfg = sidecar.PixtralConfig()

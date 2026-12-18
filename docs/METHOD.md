@@ -32,5 +32,5 @@ Unlike raw (`58.94 GiB`) or trunk-only IQ8R (`56.09 GiB`) checkpoints — which 
   - Task & protocol parity: `recipe scorecard` (grounded, tool-calling chains, MMLU-200), GSM8K, long-context needle up to `512K`, `reasoning_effort` (`low`/`high`/`max`), and Pixtral vision image checks.
   - Exactness: `100%` greedy (`T=0`) token-hash parity between MTP3 and plain decode, and between solo and batched lanes.
 - **Benchmarks (measured-pending):**
-  - Two-phase BetterBench 0.6.1 (`bench/run_betterbench.sh`: `--decode --prefill` then `--concurrency` + `bench/merge_betterbench.py`) at `--max-model-len 512000`, `concurrency = [1, 2, 4, 8, 16]`, `prefill_depths = [2000, 8000, 16000, 32000, 64000, 131072]`.
+  - Canonical BetterBench 0.6.1 (`bench/run_betterbench.sh`: `--decode --prefill` then `--concurrency` + `bench/merge_betterbench.py`) using full publishable BetterBench `default.json` + `deep_prefill.json` settings (`runs_per_category = 20`, `warmup = 3`, `unique_nonce = true`, `concurrency = [1, 2, 4, 8, 16]` with `48` requests/level, `prefill_depths = [2000, 8000, 16000, 32000, 64000, 128000, 250000]` with `8` runs / `2` warmup) at `--max-model-len 512000`, stamping `policy` and `power=300W-0mV` provenance notes.
   - Same-host ABBA medians across all 7 headline cells + drafted cells, plus 30-minute cancel soak before promoting to `default`.

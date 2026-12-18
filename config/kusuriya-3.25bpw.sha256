@@ -1,0 +1,21 @@
+# Immediate bring-up EXL3-INT8 checkpoint:
+#   kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 (--revision 3.25bpw)
+# Commit: 791d8242d4a87ee782be21033d3b712e08f8886c
+# Size: 39.875 GiB stored (39.96 GiB on disk across 6 shards; Mean KLD 0.007221, Top-1 95.31%)
+# Derived from mistralai/NemoChonk-Nano-95B-A7B-Preview@734979ee6f2e51b194a223139ce58b00f7a6dde2
+# (Mistral 5 Ecosystem Open-Weight License, attribution: 2026 - Mistral).
+#
+# Note: This text+MTP pack omits Pixtral vision weights; place companion `vision.safetensors`
+# (3.110 GiB BF16 from the base checkpoint) in the pack dir or pass `--vision-model` to
+# `scripts/vision/pixtral_sidecar.py` to keep vision ON by default.
+6db8b1fe3ffc936ebabffaeedccdd7c3ce7b0f6ab0621904a206dffe9f99f170  model-00001-of-00006.int8_w32.safetensors
+ab89590d736f55c4827dbb8bf20037b79da0ba9c21fbf5e19f23b4dadaa118b0  model-00002-of-00006.safetensors
+2fc52d0b68cdd862611780148f112762b7c937b20934a766c53dd7bfe61f730e  model-00003-of-00006.safetensors
+7ad1d9e0d4ee48646ac2ac2c01a7a27b9d0ceeda7783e50180005d376bbd633c  model-00004-of-00006.safetensors
+0c2689919461a0b0c3f94efda113e825db46c269c6fe9c80bccd0016a2c92570  model-00005-of-00006.safetensors
+277f0e6c584611b1642d99a302e89fa42a7ca11b02791f675665c68d6ec5be49  model-00006-of-00006.int8_w32.safetensors
+f9865d9e1135c37ec05cce2912a041f8594d33526dbd0e12f166ec3d59d2cd6e  model.safetensors.index.json
+6385d906054a80d96a91804256cb6e4dd3611a7a360ac66984810a34e8bfd32b  config.json
+71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297  params.json
+27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c  tekken.json
+9a5193e6d8044ae36b8fe894ca14461d23c2c9e79b721173f12bdc2e89f53ffc  quantization_config.json

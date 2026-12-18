@@ -50,4 +50,13 @@ Third-Party Model and Software Notices
    References PR #35028 (NemoChonk architecture), PR #35052 (built-in MTP),
    and PR #35025 (GDP rollback semantics).
 
+8. xgrammar (Structured Output & Required Tool Calls Addon)
+   License: Apache License, Version 2.0
+   Source: https://github.com/mlc-ai/xgrammar
+
+9. Kusuriya-Labs EXL3-INT8 Bring-Up Checkpoint (3.25bpw)
+   Source: https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8
+   Derivative of mistralai/NemoChonk-Nano-95B-A7B-Preview under the Mistral 5
+   Ecosystem Open-Weight License (attribution: 2026 - Mistral).
+
 No AGPL-3.0-only software or code is included in or derived by this repository.

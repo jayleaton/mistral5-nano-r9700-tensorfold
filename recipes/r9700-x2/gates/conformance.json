@@ -1,7 +1,7 @@
 {
  "name": "mistral5-nano-r9700-x2",
  "family": "mistral5 on hip (gfx1201, TP2)",
- "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview (exl3-tiered mistral5-exl3-v1 + native MTP3 + Pixtral vision)",
+ "checkpoint": "kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8@3.25bpw (or mistral5-exl3-v1 + native MTP3 + Pixtral vision)",
  "serve": [],
  "sampled": {
   "temperature": 1.0,

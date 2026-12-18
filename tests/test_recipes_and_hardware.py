@@ -17,7 +17,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 KIT_REV = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
 ENGINE_REV = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
 ENGINE_TREE = "dea27f56ad92638a7656ff4fbd7c9a933c026790"
-WEIGHTS_REV = "734979ee6f2e51b194a223139ce58b00f7a6dde2"
+WEIGHTS_REV = "791d8242d4a87ee782be21033d3b712e08f8886c"
+EXPECTED_POLICY = (
+    "exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152"
+)
 
 
 class HardwareAndRecipeTest(unittest.TestCase):
@@ -57,20 +60,22 @@ class HardwareAndRecipeTest(unittest.TestCase):
 
         self.assertEqual(recipe.schema, 2)
         self.assertEqual(recipe.kit_rev, KIT_REV)
-        self.assertEqual(recipe.model, "mistralai/NemoChonk-Nano-95B-A7B-Preview")
+        self.assertEqual(recipe.model, "kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8")
         self.assertEqual(recipe.model_type, "mistral5")
-        self.assertEqual(recipe.format, "exl3-tiered")
+        self.assertEqual(recipe.format, "exl3-int8")
         self.assertEqual(recipe.ships, ("default",))
         self.assertEqual(recipe.engines["hip"].rev, ENGINE_REV)
         self.assertEqual(recipe.engines["hip"].tree, ENGINE_TREE)
         self.assertEqual(recipe.data["weights"]["rev"], WEIGHTS_REV)
+        self.assertEqual(recipe.data["weights"]["sha256"], "config/kusuriya-3.25bpw.sha256")
         self.assertEqual(recipe.model_exacts.modalities, ("text", "image"))
         self.assertEqual(recipe.model_exacts.max_context, 512000)
 
         bb = recipe.data["betterbench"]
         self.assertEqual(bb["max_model_len"], 512000)
+        self.assertEqual(bb["passes"], 20)
         self.assertEqual(bb["concurrency"], [1, 2, 4, 8, 16])
-        self.assertEqual(bb["prefill_depths"], [2000, 8000, 16000, 32000, 64000, 131072])
+        self.assertEqual(bb["prefill_depths"], [2000, 8000, 16000, 32000, 64000, 128000, 250000])
 
         findings = check.check(
             plan,
@@ -96,8 +101,10 @@ class HardwareAndRecipeTest(unittest.TestCase):
         self.assertEqual(rendered.args[ctx_idx + 1], "512000")
         self.assertIn("--vision", rendered.args)
         self.assertIn("--prompt-cache-disk", rendered.args)
+        self.assertIn("--prompt-cache-gib", rendered.args)
         self.assertIn("--mtp-depth", rendered.args)
-        self.assertEqual(rendered.env.get("TF_POLICY"), "exl3_int8=on,kv=nvme,kv_host_mib=1536")
+        self.assertIn("--mtp-shortlist", rendered.args)
+        self.assertEqual(rendered.env.get("TF_POLICY"), EXPECTED_POLICY)
 
         # Verify kit roofline scaling across TP=2 ranks
         ev = roofline.evaluate_target(
@@ -108,7 +115,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         )
         self.assertIn("prefill_cells", ev)
         self.assertIn("decode_x1_cells", ev)
-        self.assertAlmostEqual(ev["decode_x1_cells"]["decode.code.x1"], 69.8, delta=0.5)
+        self.assertAlmostEqual(ev["decode_x1_cells"]["decode.code.x1"], 69.0, delta=0.5)
 
     def test_readmes_pass_c13_roofline_check(self) -> None:
         for path in (

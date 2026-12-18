@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Two-phase BetterBench 0.6.1 runner for Mistral 5 Nano 95B-A7B on 2x AMD R9700 (TensorFold HIP).
+# Canonical BetterBench 0.6.1 two-phase runner for Mistral 5 Nano 95B-A7B on 2x AMD R9700 (TensorFold HIP).
+# Uses full publishable BetterBench defaults (20 passes/category, 3 warmup, 48 concurrency requests,
+# 8 prefill runs / 2 warmup up to 250K depth, unique_nonce=true) so results are strictly comparable
+# with BetterBench 0.6.1 default.json + deep_prefill.json.
+#
 # Phase 1: --decode --prefill
 # Phase 2: --concurrency
-# Final:   merge both JSON files via bench/merge_betterbench.py and render markdown report.
+# Final:   merge both JSON files via bench/merge_betterbench.py and render markdown + HTML reports.
 #
 # Parameterized purely via environment variables (no hardcoded hosts, IPs, or paths):
 #   BB_BIN          BetterBench 0.6.1 binary (default: betterbench)
@@ -11,7 +15,9 @@
 #   TARGET_HW       Hardware label (default: r9700-x2)
 #   TP_DEGREE       Tensor-parallel degree (default: 2)
 #   ENGINE_NOTE     Engine provenance note (default: tensorfold-mistral5-hip)
-#   QUANT_NOTE      Quant provenance note (default: exl3-int8)
+#   QUANT_NOTE      Quant provenance note (default: kusuriya-exl3-int8-3.25bpw)
+#   POLICY_NOTE     Policy provenance note (default: exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152)
+#   POWER_NOTE      Clock/power provenance note (default: 300W-0mV)
 #   MTP_NOTE        MTP depth note (default: 3)
 #   MAX_MODEL_LEN   Max context length passed to BetterBench (default: 512000)
 #   BB_CONFIG       Path to bb-config.json (default: bench/bb-config.json)
@@ -28,7 +34,9 @@ MODEL_NAME="${MODEL_NAME:-mistral5-nano}"
 TARGET_HW="${TARGET_HW:-r9700-x2}"
 TP_DEGREE="${TP_DEGREE:-2}"
 ENGINE_NOTE="${ENGINE_NOTE:-tensorfold-mistral5-hip}"
-QUANT_NOTE="${QUANT_NOTE:-exl3-tiered}"
+QUANT_NOTE="${QUANT_NOTE:-kusuriya-exl3-int8-3.25bpw}"
+POLICY_NOTE="${POLICY_NOTE:-exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152}"
+POWER_NOTE="${POWER_NOTE:-300W-0mV}"
 MTP_NOTE="${MTP_NOTE:-3}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-512000}"
 BB_CONFIG="${BB_CONFIG:-$SCRIPT_DIR/bb-config.json}"
@@ -62,6 +70,16 @@ if command -v curl >/dev/null 2>&1; then
     fi
 fi
 
+common_notes=(
+    --note "engine=${ENGINE_NOTE}"
+    --note "quant=${QUANT_NOTE}"
+    --note "tp=${TP_DEGREE}"
+    --note "hardware=${TARGET_HW}"
+    --note "mtp=${MTP_NOTE}"
+    --note "policy=${POLICY_NOTE}"
+    --note "power=${POWER_NOTE}"
+)
+
 echo ">>> [Phase 1/2] BetterBench --decode --prefill ($TARGET_HW, tp=$TP_DEGREE, ctx=$MAX_MODEL_LEN) <<<"
 t0="$(date +%s)"
 "$BB_BIN" run \
@@ -72,11 +90,7 @@ t0="$(date +%s)"
     --max-model-len "$MAX_MODEL_LEN" \
     --decode --prefill \
     --name "mistral5-nano-${TARGET_HW}-dec-pf" \
-    --note "engine=${ENGINE_NOTE}" \
-    --note "quant=${QUANT_NOTE}" \
-    --note "tp=${TP_DEGREE}" \
-    --note "hardware=${TARGET_HW}" \
-    --note "mtp=${MTP_NOTE}" \
+    "${common_notes[@]}" \
     "${extra_flags[@]}" \
     --out "$OUT_DIR/betterbench-dec-pf.json" | tee "$OUT_DIR/betterbench-dec-pf.log"
 t1="$(date +%s)"
@@ -93,11 +107,7 @@ t2="$(date +%s)"
     --max-model-len "$MAX_MODEL_LEN" \
     --concurrency \
     --name "mistral5-nano-${TARGET_HW}-conc" \
-    --note "engine=${ENGINE_NOTE}" \
-    --note "quant=${QUANT_NOTE}" \
-    --note "tp=${TP_DEGREE}" \
-    --note "hardware=${TARGET_HW}" \
-    --note "mtp=${MTP_NOTE}" \
+    "${common_notes[@]}" \
     "${extra_flags[@]}" \
     --out "$OUT_DIR/betterbench-conc.json" | tee "$OUT_DIR/betterbench-conc.log"
 t3="$(date +%s)"

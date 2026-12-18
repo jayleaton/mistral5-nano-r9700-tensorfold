@@ -380,42 +380,55 @@ class LRUCache:
             self._bytes -= len(evicted[3])
 
 
-def _load_vision_state_dict(model_dir: Path) -> dict[str, Any]:
-    """Load only Pixtral vision tensors from `vision.safetensors` or `consolidated.safetensors.index.json`."""
+def _load_vision_state_dict(model_dir: Path, vision_model_dir: Path | None = None) -> dict[str, Any]:
+    """Load only Pixtral vision tensors from `vision.safetensors` or a safetensors index.
+
+    Searches `model_dir` first, then optional `vision_model_dir` (e.g. base Mistral checkpoint
+    when serving a text+MTP bring-up pack such as Kusuriya 3.25bpw without embedded vision shards).
+    """
     from safetensors import safe_open
 
-    split_file = model_dir / "vision.safetensors"
-    sd: dict[str, Any] = {}
-    if split_file.is_file():
-        with safe_open(str(split_file), framework="pt", device="cpu") as fh:
-            for key in fh.keys():
-                if key.startswith(VISION_TENSOR_PREFIXES):
-                    sd[key] = fh.get_tensor(key)
-        return sd
+    search_dirs = [model_dir]
+    if vision_model_dir is not None and vision_model_dir != model_dir:
+        search_dirs.append(vision_model_dir)
 
-    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
-        idx_path = model_dir / index_name
-        if idx_path.is_file():
-            weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
-            want = [k for k in weight_map if k.startswith(VISION_TENSOR_PREFIXES)]
-            for shard_name in sorted({weight_map[k] for k in want}):
-                with safe_open(str(model_dir / shard_name), framework="pt", device="cpu") as fh:
-                    for key in want:
-                        if weight_map[key] == shard_name:
-                            sd[key] = fh.get_tensor(key)
-            return sd
+    for root in search_dirs:
+        split_file = root / "vision.safetensors"
+        sd: dict[str, Any] = {}
+        if split_file.is_file():
+            with safe_open(str(split_file), framework="pt", device="cpu") as fh:
+                for key in fh.keys():
+                    if key.startswith(VISION_TENSOR_PREFIXES):
+                        sd[key] = fh.get_tensor(key)
+            if sd:
+                return sd
 
-    single = model_dir / "consolidated.safetensors"
-    if single.is_file():
-        with safe_open(str(single), framework="pt", device="cpu") as fh:
-            for key in fh.keys():
-                if key.startswith(VISION_TENSOR_PREFIXES):
-                    sd[key] = fh.get_tensor(key)
-        return sd
+        for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+            idx_path = root / index_name
+            if idx_path.is_file():
+                weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+                want = [k for k in weight_map if k.startswith(VISION_TENSOR_PREFIXES)]
+                if not want:
+                    continue
+                for shard_name in sorted({weight_map[k] for k in want}):
+                    with safe_open(str(root / shard_name), framework="pt", device="cpu") as fh:
+                        for key in want:
+                            if weight_map[key] == shard_name:
+                                sd[key] = fh.get_tensor(key)
+                if sd:
+                    return sd
 
-    raise FileNotFoundError(
-        f"no vision.safetensors, model/consolidated safetensors index, or consolidated.safetensors in {model_dir}"
-    )
+        single = root / "consolidated.safetensors"
+        if single.is_file():
+            with safe_open(str(single), framework="pt", device="cpu") as fh:
+                for key in fh.keys():
+                    if key.startswith(VISION_TENSOR_PREFIXES):
+                        sd[key] = fh.get_tensor(key)
+            if sd:
+                return sd
+
+    searched = ", ".join(str(d) for d in search_dirs)
+    raise FileNotFoundError(f"no Pixtral vision weights found in: {searched}")
 
 
 def _build_torch_pixtral(cfg: PixtralConfig, device_str: str):
@@ -568,8 +581,15 @@ def _build_torch_pixtral(cfg: PixtralConfig, device_str: str):
 class TorchPixtralBackend:
     """Default PyTorch backend (CPU-default; optional CUDA) loading safetensors on demand."""
 
-    def __init__(self, model_dir: Path, cfg: PixtralConfig, device: str = "cpu") -> None:
+    def __init__(
+        self,
+        model_dir: Path,
+        cfg: PixtralConfig,
+        device: str = "cpu",
+        vision_model_dir: Path | None = None,
+    ) -> None:
         self.model_dir = model_dir
+        self.vision_model_dir = vision_model_dir
         self.cfg = cfg
         self.device_str = device
         self._model = None
@@ -586,7 +606,7 @@ class TorchPixtralBackend:
         if self._model is not None:
             return
         t0 = time.time()
-        sd = _load_vision_state_dict(self.model_dir)
+        sd = _load_vision_state_dict(self.model_dir, self.vision_model_dir)
         model = _build_torch_pixtral(self.cfg, self.device_str)
         model.load_state_dict(sd, strict=True)
         count = len(sd)
@@ -805,6 +825,11 @@ def _env_nonneg_int(parser: argparse.ArgumentParser, name: str, default: int) ->
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Pixtral 30-layer vision encoder sidecar for Mistral 5 Nano")
     p.add_argument("--model", default="/model", help="Path to checkpoint dir with params.json and safetensors")
+    p.add_argument(
+        "--vision-model",
+        default=None,
+        help="Optional fallback dir containing vision.safetensors or base Pixtral shards (for text+MTP packs)",
+    )
     p.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=18950, help="TCP listen port (default: 18950)")
     p.add_argument("--device", default="cpu", help="Torch device (default: cpu; optional: cuda)")
@@ -838,8 +863,12 @@ def main(
 ) -> int:
     opts = parse_args(argv)
     model_dir = Path(opts.model)
+    vision_dir = Path(opts.vision_model) if opts.vision_model else None
     cfg = load_pixtral_config(model_dir)
-    backend = backend_factory(model_dir, cfg, opts.device)
+    if backend_factory is TorchPixtralBackend:
+        backend = TorchPixtralBackend(model_dir, cfg, opts.device, vision_model_dir=vision_dir)
+    else:
+        backend = backend_factory(model_dir, cfg, opts.device)
     svc = EncoderService(
         cfg,
         backend,

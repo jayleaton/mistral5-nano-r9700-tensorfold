@@ -4,10 +4,11 @@ Standalone `tensorfold-recipe-kit` (schema 2) recipe repository for serving
 [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 (Mistral 5 Nano Preview, 95.2B text+MTP / 100.16B total including Pixtral vision, 5.95B active GEMM parameters) on **2× AMD Radeon AI PRO R9700** (`gfx1201`, RDNA4, `31.86 GiB` each = `63.72 GiB` VRAM TP2, `300 W` stock cap/card):
 
-- **All-VRAM EXL3-INT8 quant (`~40.0–42.7 GiB`):** Keeps 100% of text + MTP3 weights resident in 2× R9700 VRAM (`~20.0–21.4 GiB/card`, `~21–24 GiB` headroom, zero host-RAM expert tiering).
+- **All-VRAM EXL3-INT8 quant (`~39.9 GiB` bring-up / `<= 44.5 GiB` custom):** Pins [`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8`](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) (`3.25bpw`, `39.88 GiB`, oracle Mean KLD `0.007221`, Top-1 `95.31%`) for immediate bring-up, while staying 1-to-1 compatible with custom `mistral5-exl3-v1` packs (`config/pack.sha256`). Zero host-RAM expert tiering.
+- **Proven Qwen 1× R9700 HIP learnings applied:** `TF_POLICY="exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152"`, `15 GiB` host radix prompt cache (`--prompt-cache-gib 15`), stock `300 W / 0 mV` clocks, `xgrammar v0.2.8` structured-output addon, and `testkit` scorecard gates (`mmlu200`, `office-tools`, `office-grounded`).
 - **500K (`512,000`-token) context + NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), backed by `kv=nvme` (`--prompt-cache-disk prompt-cache`, `16 GiB` RAM L2 + `128 GiB` NVMe pool).
-- **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand `scripts/vision/pixtral_sidecar.py` (`--device cpu`, `dim = 3072`, `0 GiB` steady-state GPU VRAM).
-- **Native 3-token MTP speculation:** Built-in 1-layer MoE+DSA MTP (`--mtp-depth 3`) with frequency-ranked shortlist / quantized draft `lm_head`.
+- **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand `scripts/vision/pixtral_sidecar.py` (`--device cpu`, `dim = 3072`, `0 GiB` steady-state GPU VRAM; supports embedded `vision.safetensors` or `--vision-model` fallback for text+MTP packs).
+- **Canonical BetterBench 0.6.1 suite:** Full publishable defaults (`20` passes/category, `3` warmup, `48` concurrency requests across `[1, 2, 4, 8, 16]`, `8` prefill runs / `2` warmup up to `250K` depth, `unique_nonce = true`) matching `default.json` + `deep_prefill.json`.
 
 > **Status:** Scaffolding, schema-2 manifest, `hardware/r9700x2.toml` (with verified single-R9700 `gfx1201` roofline receipt), Nano Pixtral vision sidecar, BetterBench 0.6.1 runner, public hygiene checks, and CPU unit tests are complete. Live 2× R9700 model benchmarks, KL receipts, and token hashes are **measured-pending** (no fabricated numbers).
 
@@ -25,7 +26,7 @@ All throughput numbers below are derived from exact `params.json` / safetensors 
 
 | Target | Quant & Placement | Active Read/Tok (GB, ESTIMATE) | Plain DRAM Roof (tok/s, ESTIMATE) | MTP3 Roof (tok/s, ESTIMATE) | % of roof | Status |
 |---|---|---:|---:|---:|---|---|
-| `2× AMD R9700` (`gfx1201`, TP2, 300 W/card) | All-VRAM `exl3-tiered` (`mistral5-exl3-v1`: integer-K2 `~3.70 bpw` routed + `6–8 bpw` trunk/head + MTP3, `~43–44.5 GiB` VRAM; Pixtral on CPU sidecar) | `4.41` (`2.20`/rank) | `286.6` (`234.7` w/ TP2 P2P) | `411.5` code / `335.3` chat (TP2 sys floor) | pending (measured-pending) | ESTIMATE |
+| `2× AMD R9700` (`gfx1201`, TP2, 300 W/card) | All-VRAM `EXL3-INT8` (`kusuriya-labs 3.25bpw` `39.88 GiB` bring-up; compatible w/ `mistral5-exl3-v1` `<= 44.5 GiB`; Pixtral CPU sidecar) | `4.36` (`2.18`/rank) | `289.8` (`236.9` w/ TP2 P2P) | `415.8` code / `338.8` chat (TP2 sys floor) | pending (measured-pending) | ESTIMATE |
 
 ## Repository Layout
 
