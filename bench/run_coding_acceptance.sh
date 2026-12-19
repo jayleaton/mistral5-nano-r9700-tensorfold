@@ -15,6 +15,7 @@
 #   OUT_DIR                Output directory for coding-acceptance.json (default: results)
 #   SESSIONS               Concurrent long-context sessions for Gate B (default: 2)
 #   PROMPT_TOKENS          Target prompt tokens per long session (default: 16384)
+#   SPILL_SESSIONS         Eviction filler sessions for Gate C (default: 2)
 #   SPILL_TOKENS           Filler tokens per eviction pass in Gate C (default: 8192)
 #   MIN_DECODE_TPS         Gate B interleaved decode tok/s floor (default: 10.0)
 #   MIN_TIERED_DECODE_TPS  Gate C tiered decode tok/s floor (default: 15.0)
@@ -29,6 +30,7 @@ MODEL_NAME="${MODEL_NAME:-mistral5-nano}"
 OUT_DIR="${OUT_DIR:-results}"
 SESSIONS="${SESSIONS:-2}"
 PROMPT_TOKENS="${PROMPT_TOKENS:-16384}"
+SPILL_SESSIONS="${SPILL_SESSIONS:-2}"
 SPILL_TOKENS="${SPILL_TOKENS:-8192}"
 MIN_DECODE_TPS="${MIN_DECODE_TPS:-10.0}"
 MIN_TIERED_DECODE_TPS="${MIN_TIERED_DECODE_TPS:-15.0}"
@@ -44,6 +46,7 @@ cmd=(
   --model "$MODEL_NAME"
   --sessions "$SESSIONS"
   --prompt-tokens "$PROMPT_TOKENS"
+  --spill-sessions "$SPILL_SESSIONS"
   --spill-tokens "$SPILL_TOKENS"
   --min-decode-tps "$MIN_DECODE_TPS"
   --min-tiered-decode-tps "$MIN_TIERED_DECODE_TPS"

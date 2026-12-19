@@ -1,17 +1,18 @@
 # Public Field Scan — Mistral 5 Nano 95B-A7B × 2× AMD R9700 (`gfx1201`)
 
-Scan date: 2026-12-19 (refreshed from 2026-12-18; ~30 hours after the 2026-12-17 release of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, sha `734979ee6f2e51b194a223139ce58b00f7a6dde2`).
+Scan date: 2026-12-19 (updated `2026-12-19T11:12Z` with `jarvis` 2× R9700 BetterBench `v26.12.1.1` receipt `commit 0c901e248`; base checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview`, sha `734979ee6f2e51b194a223139ce58b00f7a6dde2`).
 
 ## Key Findings
 
-1. **Public 2× R9700 (`gfx1201`) benchmarks already exist** via Radiance (`constantix/radiance-nemochonk` `d83b1c34` and `1337Hero/nemochonk-nano-native-radiance`, Apache-2.0): up to **`163.4 tok/s`** greedy MTP3 (`150.2 tok/s` BetterBench v1.0 combined: **`153.5` code**, **`137.8` chat**, `172.0` json, `163.6` file_edit; `71.1 tok/s` plain) with a `49,152`-row shortlist + `int8` draft head sidecar, **`6,032 tok/s`** cold 64K prefill (`4096` chunks), **`330.1 tok/s`** at 4 concurrent streams, and **`270.7–456 tok/s`** at 8 concurrent streams (`1337Hero` IQ8R).
+1. **New #1 `2× R9700` (`gfx1201`) benchmark bar (`jarvis`, `commit 0c901e248`, `2026-12-19T11:12Z`, BetterBench `v26.12.1.1`, `20` passes/cat, `T=0.7`, cold nonce):** `2× R9700` TP2 (`300 W`, `-70 mV` UV, `iq8r-rtn-mxfp4`, `mtp-q2-spec7-adaptive`, `fp8` KV, `expert_tiered`, `1M` max ctx) reached **`247.3 tok/s`** combined decode (`json 291.8`, `file_edit 282.0`, `summ 266.2`, `math 265.9`, `code 248.6`, `chat 223.2`, `reason 216.7`, `prose 205.2`; TTFT p50 **`44 ms`**, stream-update gap `9.8–10.7 ms` med / `13.8 ms` p99), **`11,687 tok/s`** 64K prefill, and **`715.9 tok/s`** aggregate at `x8` (`100.7`/req, `48/48` OK). Earlier Radiance baselines (`constantix/radiance-nemochonk` `d83b1c34`, `1337Hero/nemochonk-nano-native-radiance`) reached `150.2` BB combined (`163.4` greedy), `6,032` 64K prefill, and `270.7–456` at `x8`.
 2. **Radiance's native (`58.79 GiB`) and IQ8R (`56.09 GiB`) containers do not fit all-VRAM on 2× 32 GiB R9700**, forcing `placement: expert_tiered` (`13.03 GiB/rank` of experts streaming over PCIe from host RAM).
 3. **`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8` (`3.25bpw`, MIT quantizer in `kusuriya-labs/shelf`)** proves that `EXL3-INT8` (`w1 = 3.0 bpw`, `w2 = 3.5 bpw`, `6.0 bpw` trunk, `int8_w32` embed/head, MTP included) fits in **`39.88 GiB`** (`~20 GiB/card`, `~23.7 GiB` combined headroom on 2× R9700!) with **Mean KLD `0.007221`** and **Top-1 agreement `95.31%`** vs the FP32 oracle.
 
 ## 1. Public `2× R9700` & AMD ROCm Results
 
-| Date | Source | Hardware | Engine | Quant | Cold Prefill | Plain Decode | Drafted Decode (MTP3) | Concurrent | License |
+| Date | Source | Hardware | Engine | Quant | Cold Prefill | Plain Decode | Drafted Decode (MTP) | Concurrent | License |
 |---|---|---|---|---|---|---|---|---|---|
+| 2026-12-19 | `jarvis` (`commit 0c901e248`, BB `v26.12.1.1`) | 2× R9700 TP2 (300 W, `-70 mV`) | Radiance (`tp_wire: exact`) | `iq8r-rtn-mxfp4`, `fp8` KV (`1M` ctx), `expert_tiered`, `mtp-q2-spec7-adaptive` | **`11,687 tok/s`** (`64K`) | — | **`247.3`** BB comb. (`248.6` code, `223.2` chat, `291.8` json, `282.0` edit; TTFT `44 ms`) | x8: **`715.9`** (`100.7`/req, `48/48` OK) | Apache-2.0 |
 | 2026-12-18 | `constantix/radiance-nemochonk` (`d83b1c34`) | 2× R9700 TP2 | Radiance `mistrallarge5` | Native BF16 + MXFP4 (`58.79 GiB`), `expert_tiered`, FP8 KV, vision in RAM | **`6,032 tok/s`** (`64K` med) | `71.1 tok/s` (`12.7 ms`) | **`150.2`** BB v1.0 (`153.5` code, `137.8` chat); **`163.4`** greedy w/ 49K shortlist + int8 head | x4: **`330.1`** | Apache-2.0 |
 | 2026-12-18 | `1337Hero/nemochonk-nano-native-radiance` | 2× R9700 TP2 (300 W) | Radiance PR #1394 | IQ8R trunk + MXFP4 (`56.09 GiB`, `13 GiB/rank` host RAM) | `5,519` (`6K`) / `4,662` (`24K`) / `3,365` (`48K`) | — | **`123.8`** BetterBench med (`119.1` code, `106.0` chat) | x4: `229.7`; x8: `270.7` (`456` PR author 210 W) | Apache-2.0 |
 | 2026-12-18 | Same card (`1337Hero` baseline) | 2× R9700 | `llama.cpp` #35025 (Vulkan) | `Q8_0` trunk + MXFP4 | `557` (`1.5K`) / `536` (`48K`) | — | `76.7 tok/s` med | x8: `69.9` | MIT |
