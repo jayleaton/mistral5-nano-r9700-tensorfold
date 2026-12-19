@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 10478a1b375947e2e54c54a279d9b5bb8c626ade Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 18:50:30 +0700
-Subject: [PATCH 09/10] mistral5: Wave 14 roofline HIP kernels, P2P MTP chain,
+Subject: [PATCH 09/13] mistral5: Wave 14 roofline HIP kernels, P2P MTP chain,
  and Tekken v15 tool calling
 
 ---
@@ -5339,3 +5339,6 @@ index 00000000..2c389cd1
 +    try std.testing.expect(std.mem.indexOf(u8, out, "\"strict\"") == null);
 +    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"bash\"") != null);
 +}
+-- 
+2.56.0
+

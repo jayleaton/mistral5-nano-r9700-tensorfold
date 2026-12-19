@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From feb8c93b6e110cc3a29ac2308e3cb4be0a7809b1 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 10:44:20 +0700
-Subject: [PATCH 01/10] Add mistral5 Flash 92-layer family with 450K KV, MTP3,
+Subject: [PATCH 01/13] Add mistral5 Flash 92-layer family with 450K KV, MTP3,
  and Pixtral vision
 
 ---
@@ -5469,3 +5469,6 @@ index 00000000..9693f08f
 +    try std.testing.expect(idx.hasMtpWeights());
 +    try std.testing.expect(idx.hasVisionWeights());
 +}
+-- 
+2.56.0
+

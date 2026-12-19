@@ -16,7 +16,7 @@ from tensorfold_testkit.gates import hashes
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KIT_REV = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
 ENGINE_REV = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-ENGINE_TREE = "20acfce84f4762751f14181f96d14ce3754222e3"
+ENGINE_TREE = "9a5649d0464a9ce024360cd9fc32c74ec8735375"
 WEIGHTS_REV = "791d8242d4a87ee782be21033d3b712e08f8886c"
 EXPECTED_POLICY = "exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on"
 
@@ -65,7 +65,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         self.assertEqual(recipe.ships, ("default",))
         self.assertEqual(recipe.engines["hip"].rev, ENGINE_REV)
         self.assertEqual(recipe.engines["hip"].tree, ENGINE_TREE)
-        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["hip"].series)), 10)
+        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["hip"].series)), 13)
         self.assertEqual(recipe.data["weights"]["rev"], WEIGHTS_REV)
         self.assertEqual(recipe.data["weights"]["sha256"], "config/kusuriya-3.25bpw.sha256")
         self.assertEqual(recipe.model_exacts.modalities, ("text", "image"))

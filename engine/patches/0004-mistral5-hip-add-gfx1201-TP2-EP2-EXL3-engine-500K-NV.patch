@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e11c1600cd07d444c8e9641378bdb32613fb1e6a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 21:51:12 +0700
-Subject: [PATCH 04/10] mistral5(hip): add gfx1201 TP2+EP2 EXL3 engine, 500K
+Subject: [PATCH 04/13] mistral5(hip): add gfx1201 TP2+EP2 EXL3 engine, 500K
  NVMe KV offload, MTP3, and Pixtral vision
 
 ---
@@ -6456,3 +6456,6 @@ index 00000000..39922351
 +    const card_bytes: u64 = 31 * 1024 * 1024 * 1024;
 +    try std.testing.expect(est.totalPerRankBytes() < card_bytes);
 +}
+-- 
+2.56.0
+

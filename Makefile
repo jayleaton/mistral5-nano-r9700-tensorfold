@@ -47,8 +47,7 @@ test:
 
 kit-check:
 	PYTHONPATH=$(PYTHONPATH_KIT) python3 -m unittest discover -s recipes/r9700-x2/tests
-	# Remove --allow-pending-acceptance once live results/coding-acceptance.json is committed.
-	PYTHONPATH=$(PYTHONPATH_KIT) $(KIT_DIR)/bin/recipe publish-check --allow-pending-acceptance .
+	PYTHONPATH=$(PYTHONPATH_KIT) $(KIT_DIR)/bin/recipe publish-check .
 	@if git rev-parse --verify HEAD >/dev/null 2>&1; then \
 		./scripts/check-public.sh --history; \
 	fi

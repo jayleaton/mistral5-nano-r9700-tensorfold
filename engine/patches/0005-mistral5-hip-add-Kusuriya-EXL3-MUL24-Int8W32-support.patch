@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 6414ad3456e95392e50b9924368b9b1e02966f7e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 22:02:05 +0700
-Subject: [PATCH 05/10] mistral5(hip): add Kusuriya EXL3-MUL24 + Int8W32
+Subject: [PATCH 05/13] mistral5(hip): add Kusuriya EXL3-MUL24 + Int8W32
  support and batched gfx1201 WMMA prefill
 
 ---
@@ -2021,3 +2021,6 @@ index 9693f08f..63d44251 100644
          if (!has_emb) return error.MissingTensor;
          for ([_][]const u8{ "norm.weight", "wide_residual_readout.read_logit" }) |name| {
              if (!self.has(name)) return error.MissingTensor;
+-- 
+2.56.0
+

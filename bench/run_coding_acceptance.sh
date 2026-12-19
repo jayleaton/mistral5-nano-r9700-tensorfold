@@ -17,6 +17,7 @@
 #   PROMPT_TOKENS          Target prompt tokens per long session (default: 16384)
 #   SPILL_SESSIONS         Eviction filler sessions for Gate C (default: 2)
 #   SPILL_TOKENS           Filler tokens per eviction pass in Gate C (default: 8192)
+#   MAX_TOKENS             Max completion tokens per probe (default: 512)
 #   MIN_DECODE_TPS         Gate B interleaved decode tok/s floor (default: 10.0)
 #   MIN_TIERED_DECODE_TPS  Gate C tiered decode tok/s floor (default: 15.0)
 #   MIN_TIERED_PREFILL_TPS Gate C tiered prefill tok/s floor (default: 100.0)
@@ -32,6 +33,7 @@ SESSIONS="${SESSIONS:-2}"
 PROMPT_TOKENS="${PROMPT_TOKENS:-16384}"
 SPILL_SESSIONS="${SPILL_SESSIONS:-2}"
 SPILL_TOKENS="${SPILL_TOKENS:-8192}"
+MAX_TOKENS="${MAX_TOKENS:-512}"
 MIN_DECODE_TPS="${MIN_DECODE_TPS:-10.0}"
 MIN_TIERED_DECODE_TPS="${MIN_TIERED_DECODE_TPS:-15.0}"
 MIN_TIERED_PREFILL_TPS="${MIN_TIERED_PREFILL_TPS:-100.0}"
@@ -48,6 +50,7 @@ cmd=(
   --prompt-tokens "$PROMPT_TOKENS"
   --spill-sessions "$SPILL_SESSIONS"
   --spill-tokens "$SPILL_TOKENS"
+  --max-tokens "$MAX_TOKENS"
   --min-decode-tps "$MIN_DECODE_TPS"
   --min-tiered-decode-tps "$MIN_TIERED_DECODE_TPS"
   --min-tiered-prefill-tps "$MIN_TIERED_PREFILL_TPS"

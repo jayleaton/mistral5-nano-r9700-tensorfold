@@ -15,7 +15,7 @@ Reproducible, self-contained recipe for serving
 PCIe Gen5 x8/x8 P2P `25.17 GB/s` agg) with [TensorFold](https://github.com/ashhart/TensorFold):
 
 - **All-VRAM EXL3-INT8 quant (`39.88 GiB` verified / `<= 44.5 GiB` custom):** Pins [`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8`](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) (`3.25bpw`, `39.88 GiB`, oracle Mean KLD `0.007221`, Top-1 `95.31%`, `28.60 GiB / 31.86 GiB` steady VRAM per rank) while remaining compatible with custom `mistral5-exl3-v1` packs (`config/pack.sha256`). Zero host-RAM expert tiering.
-- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`02a0325e`, Wave 14A–14C + Tekken v15 Tool Calling):** Clean 10-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = 20acfce84f4762751f14181f96d14ce3754222e3`, `33` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, `pr_check.py` 0 errors, zero AGPL code).
+- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`50cf5847`, Wave 14A–14C + Tekken v15 Tool Calling + Uniform 512K Multi-Slot):** Clean 13-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = 9a5649d0464a9ce024360cd9fc32c74ec8735375`, `33` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, uniform 512K multi-slot NVMe KV + fair scheduler + prefix reuse + `/metrics`, `pr_check.py` 0 errors, zero AGPL code).
 - **Tekken v15 OpenAI tool calling (verified live with OpenCode `v2.5.1`):** Full OpenAI `tools` schema serialization (`[AVAILABLE_TOOLS]`), streaming/non-streaming `tool_calls` SSE deltas (`[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]`), and multi-turn `tool` result formatting — verified live on 2× R9700 with OpenCode `v2.5.1` (`13/13` structured tool calls including parallel calls, streaming `[THINK]` reasoning, and multi-turn file read/edit/unittest loops with `0` errors).
 - **512K (`512,000`-token) 3-tier NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), `kv_hot_blocks=2048` (`131,072` hot VRAM tokens) -> `1,536 MiB` Host LRU -> `O_DIRECT` NVMe SSD (`128 GiB` pool) + `15 GiB` host radix prompt cache.
 - **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand [`scripts/vision/pixtral_sidecar.py`](scripts/vision/pixtral_sidecar.py) (`--device cpu`, `dim = 3072`, **`0.00 GiB` steady-state GPU VRAM**; attach `vision.safetensors` from the base checkpoint or pass `VISION_MODEL_DIR`).
@@ -42,7 +42,7 @@ VISION_MODEL_DIR="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" ./run.sh start
 
 # Or run the individual steps manually
 ./fetch.sh "$HOME/models"                  # download & SHA-256 verify 39.88 GiB EXL3-INT8 pack
-./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 10 patches, build binary + 33 .hsaco
+./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 13 patches, build binary + 33 .hsaco
 ./run.sh start --foreground                # or run ./scripts/serve-r9700x2.sh directly
 ```
 
@@ -84,6 +84,7 @@ Measured on **2× AMD Radeon AI PRO R9700** (`gfx1201`, `300 W` stock, PCIe Gen5
 - **16K Needle (Hot VRAM):** `pt=17445, ttft=2.754s (6,334.4 tok/s), needle=True` (`COBALT-7741-PHOENIX`).
 - **3-Tier 512K NVMe KV Spill + Reload + Exact Needle Recall:** Forced `>9K` tokens through Host LRU -> `O_DIRECT` NVMe disk (`87 MiB` written to `tf_ml5_kv_*_0.bin`), reloaded and recalled exact needle (`needle=True`).
 - **OpenCode `v2.5.1` Agentic Tool Calling (`02a0325e` / Tekken v15 tool fix):** `13/13` structured OpenAI tool calls completed (`read`, `glob`, `write`, `edit`, `shell` — including parallel tool calls, streaming `[THINK]` reasoning, and multi-turn edits up to `15.8K` input tokens, `14/14` generated `unittest` cases passing, `0` malformed tool calls or HTTP errors).
+- **Live Coding-Workflow Acceptance Gates A–D (`50cf5847`, [`results/coding-acceptance.json`](results/coding-acceptance.json)):** `verdict=PASS` (`mock=false`) across all 4 gates: Gate A (`tool_calling`: single + parallel `2` calls + `role=tool` round-trip OK), Gate B (`multi_chat`: `2/2` concurrent `20.4K`-token slots recalled needles, interleaved decode `15.29 tok/s`, disconnect recovery OK), Gate C (`nvme_kv`: hot `5,692 tok/s` prefill & forced-cold tiered `3,515 tok/s` prefill / `15.07 tok/s` decode both recalled needle cleanly), Gate D (`observability`: `/health`, `/v1/models`, and `6` `tensorfold:` Prometheus series on `/metrics`).
 
 ### Signed Kit Receipts
 
@@ -97,12 +98,12 @@ _No signed `recipe` CLI receipts yet — see verified canonical BetterBench 0.6.
 
 - [run.sh](run.sh), [fetch.sh](fetch.sh), [setup.sh](setup.sh) — One-command lifecycle CLI (`start`/`stop`/`status`/`logs`/`check`), SHA-256 checkpoint fetcher, and TensorFold HIP `gfx1201` patch+build script.
 - [scripts/serve-r9700x2.sh](scripts/serve-r9700x2.sh) — Foreground 2× R9700 launcher wiring all verified `302b4ca0` flags and `ROCR_VISIBLE_DEVICES=0,1`.
-- [engine/patches/](engine/patches/README.md) — Clean 10-patch `git format-patch` series (`afc940ec..02a0325e`, `git am` replay-verified to exact tree `20acfce84f4762751f14181f96d14ce3754222e3`).
+- [engine/patches/](engine/patches/README.md) — Clean 13-patch `git format-patch` series (`afc940ec..50cf5847`, `git am` replay-verified to exact tree `9a5649d0464a9ce024360cd9fc32c74ec8735375`).
 - [hardware/r9700x2.toml](hardware/r9700x2.toml) — 2× AMD Radeon AI PRO R9700 (`gfx1201`, 300 W/card, `ROCR_VISIBLE_DEVICES=0,1`, TP2 P2P, NVMe pool) referencing verified [hardware/receipts/roofline-r9700x1.json](hardware/receipts/roofline-r9700x1.json).
-- [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 10-patch series (`02a0325e`, tree `20acfce8`), `tp = 2`, `context = 512000`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`, and `TF_POLICY`.
+- [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 13-patch series (`50cf5847`, tree `9a5649d0`), `tp = 2`, `context = 512000`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`, and `TF_POLICY`.
 - [scripts/vision/pixtral_sidecar.py](scripts/vision/pixtral_sidecar.py) — Apache-2.0 CPU-default on-demand Pixtral 30-layer vision encoder sidecar (`dim = 3072`, `0.00 GiB` steady-state GPU VRAM).
-- [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py) — Two-phase BetterBench `0.6.1` runner (`--decode --prefill` + `--concurrency` + JSON merge) at `512,000` context.
-- [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md) — Verbatim BetterBench `0.6.1` parity report with JSON and HTML receipts (`bb_302b4ca0_{decode,prefill,conc}.{json,html}`).
+- [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py), [bench/run_coding_acceptance.sh](bench/run_coding_acceptance.sh) — Two-phase BetterBench `0.6.1` runner (`--decode --prefill` + `--concurrency` + JSON merge) and Gates A–D coding acceptance runner at `512,000` context.
+- [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md), [results/coding-acceptance.json](results/coding-acceptance.json) — Verbatim BetterBench `0.6.1` parity report (`bb_302b4ca0_{decode,prefill,conc}.{json,html}`) and live passing Gates A–D acceptance receipt (`50cf5847`).
 - [docs/FIELD.md](docs/FIELD.md), [docs/GAP.md](docs/GAP.md), [docs/METHOD.md](docs/METHOD.md), [docs/VISION.md](docs/VISION.md), [docs/LICENSING.md](docs/LICENSING.md), [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) — Field scan, measured-roof gap analysis, quantization methodology, vision protocol, licensing, and known issues.
 
 ## Links & Related Recipes
