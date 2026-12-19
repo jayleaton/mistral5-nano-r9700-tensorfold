@@ -1,19 +1,62 @@
+<p align="center">
+  <a href="https://x.com/jayleaton"><img src="https://img.shields.io/badge/Follow-%40jayleaton-000000?logo=x&logoColor=white" alt="Follow @jayleaton"></a>
+  <a href="https://buymeacoffee.com/jayleaton"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-Support-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee: Support"></a>
+</p>
+
+Follow me on X for more updates: https://x.com/jayleaton  
+Support my work here: https://buymeacoffee.com/jayleaton
+
 # Mistral 5 Nano 95B-A7B on 2× AMD R9700 (`gfx1201`) — TensorFold HIP
 
-Standalone `tensorfold-recipe-kit` (schema 2) recipe repository for serving
+Reproducible, self-contained recipe for serving
 [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-(Mistral 5 Nano Preview, 95.2B text+MTP / 100.16B total including Pixtral vision, 5.95B active GEMM parameters) on **2× AMD Radeon AI PRO R9700** (`gfx1201`, RDNA4, `31.86 GiB` each = `63.72 GiB` VRAM TP2, `300 W` stock cap/card, PCIe Gen5 x8/x8 P2P `25.17 GB/s` agg):
+(Mistral 5 Nano Preview, 95.2B text+MTP / 100.16B total including Pixtral vision, 5.95B active GEMM parameters) on
+**2× AMD Radeon AI PRO R9700** (`gfx1201`, RDNA4, `31.86 GiB` each = `63.72 GiB` VRAM TP2, `300 W` stock cap/card,
+PCIe Gen5 x8/x8 P2P `25.17 GB/s` agg) with [TensorFold](https://github.com/ashhart/TensorFold):
 
 - **All-VRAM EXL3-INT8 quant (`39.88 GiB` verified / `<= 44.5 GiB` custom):** Pins [`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8`](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) (`3.25bpw`, `39.88 GiB`, oracle Mean KLD `0.007221`, Top-1 `95.31%`, `28.60 GiB / 31.86 GiB` steady VRAM per rank) while remaining compatible with custom `mistral5-exl3-v1` packs (`config/pack.sha256`). Zero host-RAM expert tiering.
-- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`302b4ca0`):** 8-patch series in [`engine/patches/`](engine/patches/README.md) on upstream `ashhart/TensorFold` `afc940ec` (`tree = 3596cedef8c1e9930e96c0359dbc5a24cc56109d`, `29` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, `17/17` host test suites, `pr_check.py` 0 errors).
-- **Production default flags (ALL ON simultaneously):** `--tp 2 --devices 0,1 --context 512000 --parallel 16 --vision --vision-endpoint 127.0.0.1:18950 --prompt-cache-disk prompt-cache --prompt-cache-gib 15 --mtp-depth 3 --mtp-shortlist 49152` with `ROCR_VISIBLE_DEVICES=0,1` and `TF_POLICY="exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on"`.
-- **500K (`512,000`-token) 3-tier NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), `kv_hot_blocks=2048` (`131,072` hot VRAM tokens) -> `1,536 MiB` Host LRU -> `O_DIRECT` NVMe SSD (`128 GiB` pool) + `15 GiB` host radix prompt cache.
-- **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand [`scripts/vision/pixtral_sidecar.py`](scripts/vision/pixtral_sidecar.py) (`--device cpu`, `dim = 3072`, **`0.00 GiB` steady-state GPU VRAM**; supports embedded `vision.safetensors` or `--vision-model` fallback).
+- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`302b4ca0`):** Clean 8-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = 3596cedef8c1e9930e96c0359dbc5a24cc56109d`, `29` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, `17/17` host test suites, `pr_check.py` 0 errors, zero AGPL code).
+- **512K (`512,000`-token) 3-tier NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), `kv_hot_blocks=2048` (`131,072` hot VRAM tokens) -> `1,536 MiB` Host LRU -> `O_DIRECT` NVMe SSD (`128 GiB` pool) + `15 GiB` host radix prompt cache.
+- **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand [`scripts/vision/pixtral_sidecar.py`](scripts/vision/pixtral_sidecar.py) (`--device cpu`, `dim = 3072`, **`0.00 GiB` steady-state GPU VRAM**; attach `vision.safetensors` from the base checkpoint or pass `VISION_MODEL_DIR`).
 - **Canonical BetterBench 0.6.1 parity:** Full publishable [`bench/bb-config.json`](bench/bb-config.json) (`20` passes/category, `3` warmup, `T=0.7`, cold nonce, `48` concurrency requests across `[1, 2, 4, 8, 16]`, `8` prefill runs / `2` warmup).
+
+## Quick Start (One Command on Ubuntu + ROCm 2× R9700)
+
+```bash
+git clone https://github.com/jayleaton/mistral5-nano-r9700-tensorfold.git
+cd mistral5-nano-r9700-tensorfold
+./run.sh start
+```
+
+`./run.sh start` automatically checks ROCm/2× `gfx1201`, fetches and SHA-256-verifies the pinned Kusuriya `3.25bpw` checkpoint (`~40 GiB` into `$HOME/models`), clones/patches/builds TensorFold HIP + all `29` `.hsaco` kernels (`$HOME/src/tensorfold-mistral5`, requires Zig `0.17.0` and `hipcc`), starts the OpenAI-compatible server on `http://127.0.0.1:8080/v1`, and waits until `/v1/models` is healthy.
+
+```bash
+# Manage the running server
+./run.sh status
+./run.sh logs -f
+./run.sh stop
+
+# Enable Pixtral vision (0.00 GiB GPU VRAM) by pointing at a dir with vision.safetensors
+VISION_MODEL_DIR="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" ./run.sh start
+
+# Or run the individual steps manually
+./fetch.sh "$HOME/models"                  # download & SHA-256 verify 39.88 GiB EXL3-INT8 pack
+./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 8 patches, build binary + 29 .hsaco
+./run.sh start --foreground                # or run ./scripts/serve-r9700x2.sh directly
+```
+
+Run canonical BetterBench `0.6.1` against the running server:
+
+```bash
+ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./bb-out \
+  ./bench/run_betterbench.sh
+```
+
+> **Prerequisites (Ubuntu x86_64):** ROCm HIP SDK (`hipcc` + `gfx1201` support), Zig `0.17.0` (`./setup.sh` prints the exact one-liner if missing), `git`, `curl`, `python3`, and `~45 GiB` disk space for weights + build. For Pixtral vision, use a Python environment with `torch` and `safetensors` (`VISION_PYTHON=/path/to/python3`).
 
 ## Results
 
-Full verbatim BetterBench 0.6.1 report and JSON/HTML artifacts are committed in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md).
+Full verbatim BetterBench `0.6.1` report and JSON/HTML artifacts are committed in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md).
 
 ### Verified Canonical BetterBench 0.6.1 Parity (`302b4ca0`, All Features ON)
 
@@ -45,32 +88,25 @@ Signed `recipe bench` / `recipe gate` / `recipe soak` receipts (`recipe results 
 _No signed `recipe` CLI receipts yet — see verified canonical BetterBench 0.6.1 receipts in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md) above._
 <!-- recipe:results:end -->
 
-## Quick Start (2× AMD R9700)
-
-```sh
-# 1. Launch Pixtral CPU vision sidecar (0.00 GiB GPU VRAM) + TensorFold HIP TP2 server
-#    (starts sidecar automatically when START_SIDECAR=1; set START_SIDECAR=0 to manage it separately)
-SERVER_BIN=/path/to/TensorFold/zig-out/bin/mistral5-hip-server \
-KERNELS_DIR=/path/to/TensorFold/zig-out/kernels \
-MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 \
-  ./scripts/serve-r9700x2.sh
-
-# 2. Run canonical BetterBench 0.6.1 suite
-ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./bb-out \
-  ./bench/run_betterbench.sh
-```
-
 ## Repository Layout
 
+- [run.sh](run.sh), [fetch.sh](fetch.sh), [setup.sh](setup.sh) — One-command lifecycle CLI (`start`/`stop`/`status`/`logs`/`check`), SHA-256 checkpoint fetcher, and TensorFold HIP `gfx1201` patch+build script.
+- [scripts/serve-r9700x2.sh](scripts/serve-r9700x2.sh) — Foreground 2× R9700 launcher wiring all verified `302b4ca0` flags and `ROCR_VISIBLE_DEVICES=0,1`.
+- [engine/patches/](engine/patches/README.md) — Clean 8-patch `git format-patch` series (`afc940ec..302b4ca0`, `git am` replay-verified to exact tree `3596cedef8c1e9930e96c0359dbc5a24cc56109d`).
 - [hardware/r9700x2.toml](hardware/r9700x2.toml) — 2× AMD Radeon AI PRO R9700 (`gfx1201`, 300 W/card, `ROCR_VISIBLE_DEVICES=0,1`, TP2 P2P, NVMe pool) referencing verified [hardware/receipts/roofline-r9700x1.json](hardware/receipts/roofline-r9700x1.json).
 - [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 8-patch series (`302b4ca0`, tree `3596cede`), `tp = 2`, `context = 512000`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`, and `TF_POLICY`.
-- [engine/patches/](engine/patches/README.md) — Clean 8-patch `git format-patch` series (`afc940ec..302b4ca0`, `git am` replay-verified to exact tree `3596cedef8c1e9930e96c0359dbc5a24cc56109d`).
-- [scripts/serve-r9700x2.sh](scripts/serve-r9700x2.sh) — Canonical 2× R9700 launch script wiring all verified `302b4ca0` flags and `ROCR_VISIBLE_DEVICES=0,1`.
 - [scripts/vision/pixtral_sidecar.py](scripts/vision/pixtral_sidecar.py) — Apache-2.0 CPU-default on-demand Pixtral 30-layer vision encoder sidecar (`dim = 3072`, `0.00 GiB` steady-state GPU VRAM).
-- [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py) — Two-phase BetterBench 0.6.1 runner (`--decode --prefill` + `--concurrency` + JSON merge) at `512,000` context.
-- [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md) — Verbatim BetterBench 0.6.1 parity report with JSON and HTML receipts (`bb_302b4ca0_{decode,prefill,conc}.{json,html}`).
-- [scripts/check-public.sh](scripts/check-public.sh), [scripts/check_secrets.py](scripts/check_secrets.py), [scripts/safe_exec.py](scripts/safe_exec.py) — Public hygiene and secret scanner.
+- [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py) — Two-phase BetterBench `0.6.1` runner (`--decode --prefill` + `--concurrency` + JSON merge) at `512,000` context.
+- [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md) — Verbatim BetterBench `0.6.1` parity report with JSON and HTML receipts (`bb_302b4ca0_{decode,prefill,conc}.{json,html}`).
 - [docs/FIELD.md](docs/FIELD.md), [docs/GAP.md](docs/GAP.md), [docs/METHOD.md](docs/METHOD.md), [docs/VISION.md](docs/VISION.md), [docs/LICENSING.md](docs/LICENSING.md), [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) — Field scan, measured-roof gap analysis, quantization methodology, vision protocol, licensing, and known issues.
+
+## Links & Related Recipes
+
+- **Engine:** [ashhart/TensorFold](https://github.com/ashhart/TensorFold)
+- **Base Model:** [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+- **Quantized Pack (`3.25bpw` EXL3-INT8):** [kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8)
+- **Other TensorFold Recipes:** [jayleaton/qwen4-35b-a3b-tensorfold](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold) · [jayleaton/deepseek-v41-tensorfold-spark](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)
+- **Updates & Support:** [X (@jayleaton)](https://x.com/jayleaton) · [Buy Me a Coffee](https://buymeacoffee.com/jayleaton)
 
 ## Quick Verification (CPU-Only)
 
