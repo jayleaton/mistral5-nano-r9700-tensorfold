@@ -46,11 +46,14 @@ VISION_MODEL_DIR="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" ./run.sh start
 ./run.sh start --foreground                # or run ./scripts/serve-r9700x2.sh directly
 ```
 
-Run canonical BetterBench `0.6.1` against the running server:
+Run canonical BetterBench `0.6.1` and the coding-workflow acceptance gates (`Gates A–D`: OpenAI tool calling, multi-chat long-context fairness, hot vs forced-cold NVMe KV parity/latency, and `/metrics` observability) against the running server:
 
 ```bash
 ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./bb-out \
   ./bench/run_betterbench.sh
+
+ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./results \
+  make bench-acceptance KIT_DIR=/path/to/tensorfold-recipe-kit
 ```
 
 > **Prerequisites (Ubuntu x86_64):** ROCm HIP SDK (`hipcc` + `gfx1201` support), Zig `0.17.0` (`./setup.sh` prints the exact one-liner if missing), `git`, `curl`, `python3`, and `~45 GiB` disk space for weights + build. For Pixtral vision, use a Python environment with `torch` and `safetensors` (`VISION_PYTHON=/path/to/python3`).

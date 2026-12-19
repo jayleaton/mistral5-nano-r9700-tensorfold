@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from tensorfold_testkit import betterbench as tk_bb
+from tensorfold_testkit import coding_acceptance as tk_ca
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "bench"))
@@ -162,6 +165,26 @@ class BetterBenchAndHygieneTest(unittest.TestCase):
         by_lvl = {row["level"]: row["aggregate_tps"] for row in conc["concurrency"]}
         self.assertAlmostEqual(by_lvl[1], 145.95, places=1)
         self.assertAlmostEqual(by_lvl[16], 406.35, places=1)
+
+    def test_run_coding_acceptance_script_passes_in_mock_mode(self) -> None:
+        script = REPO_ROOT / "bench" / "run_coding_acceptance.sh"
+        self.assertTrue(script.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                **os.environ,
+                "MOCK": "1",
+                "OUT_DIR": tmp,
+                "PROMPT_TOKENS": "128",
+                "SPILL_TOKENS": "128",
+                "MIN_DECODE_TPS": "1.0",
+                "MIN_TIERED_DECODE_TPS": "1.0",
+                "MIN_TIERED_PREFILL_TPS": "1.0",
+            }
+            proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            doc = tk_ca.load(Path(tmp) / "coding-acceptance.json")
+            self.assertEqual(doc["verdict"], "PASS")
+            self.assertEqual(doc["model"], "mistral5-nano")
 
 
 if __name__ == "__main__":
