@@ -56,7 +56,8 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 \
   ./scripts/serve-r9700x2.sh
 
 # 2. Run canonical BetterBench 0.6.1 suite
-./bench/run_betterbench.sh http://127.0.0.1:8080/v1 mistral5-nano ./bb-out
+ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./bb-out \
+  ./bench/run_betterbench.sh
 ```
 
 ## Repository Layout
