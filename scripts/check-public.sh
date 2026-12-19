@@ -20,6 +20,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 SELF="scripts/check-public.sh"
 LOCAL_LIST=".check-public.local"
 ALLOWED_AUTHORS="${ALLOWED_AUTHORS:-58495321+jayleaton@users.noreply.github.com}"
+ALLOWED_COMMITTERS="${ALLOWED_COMMITTERS:-$ALLOWED_AUTHORS noreply@github.com}"
 
 PATTERNS=(
     'private IPv4 192.168/16|\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b|'
@@ -137,7 +138,7 @@ if [[ "${1:-}" == "--history" ]]; then
     range="${2:---all}"
     commits="$(git rev-list "$range" 2>/dev/null)" || { echo "check-public: bad revision range $range" >&2; exit 2; }
     echo "== history ($range): $(wc -w <<< "$commits") commit(s)"
-    bad_auth="$(git log "$range" --format='%h %ae %ce' | awk -v ok=" $ALLOWED_AUTHORS " 'index(ok, " " $2 " ") == 0 || index(ok, " " $3 " ") == 0')"
+    bad_auth="$(git log "$range" --format='%h %ae %ce' | awk -v ok_a=" $ALLOWED_AUTHORS " -v ok_c=" $ALLOWED_COMMITTERS " 'index(ok_a, " " $2 " ") == 0 || index(ok_c, " " $3 " ") == 0')"
     if [[ -n "$bad_auth" ]]; then
         fail=1
         echo "== commits not authored / committed as one of: $ALLOWED_AUTHORS"
