@@ -1,8 +1,10 @@
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on 2x AMD Radeon AI PRO R9700 (gfx1201, 63.72 GiB TP2).
-# Verified on engine commit 302b4ca0 (8-patch series on upstream afc940ec, tree 3596cede) with
+# Engine pin: 02a0325e (10-patch series on upstream afc940ec, tree 20acfce8, 33 gfx1201 .hsaco kernels,
+# Tekken v15 OpenAI tool calling verified live with OpenCode v2.5.1 + Wave 14A-14C kernels).
+# Canonical BetterBench 0.6.1 parity receipts (results/BETTERBENCH_302b4ca0.md) measured on 302b4ca0 with
 # kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 (3.25bpw, 39.88 GiB, KLD 0.007221),
 # 512K context + 3-tier NVMe KV offload, Pixtral CPU vision sidecar (0.00 GiB GPU VRAM),
-# graphed MTP3 + 49,152-row draft shortlist, direct VRAM P2P AllReduce, and canonical BetterBench 0.6.1.
+# graphed MTP3 + 49,152-row draft shortlist, and direct VRAM P2P AllReduce.
 
 [recipe]
 name = "mistral5-nano-r9700-x2"
@@ -21,7 +23,7 @@ schema = 2
 [engine.hip]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-tree = "3596cedef8c1e9930e96c0359dbc5a24cc56109d"
+tree = "20acfce84f4762751f14181f96d14ce3754222e3"
 series = ["patches"]
 
 [engine.hip.build]
@@ -63,6 +65,10 @@ outputs = [
     "zig-out/kernels/mistral5_wave12_decode.hsaco",
     "zig-out/kernels/mistral5_wave12_p2p_batch.hsaco",
     "zig-out/kernels/mistral5_wave13_wmma_batch.hsaco",
+    "zig-out/kernels/mistral5_wave14_decode.hsaco",
+    "zig-out/kernels/mistral5_wave14_p2p_draft.hsaco",
+    "zig-out/kernels/mistral5_wave14_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave14_prefill_mqa.hsaco",
 ]
 
 # Structured outputs & required tool calls (proven on Qwen4 1x R9700 release).

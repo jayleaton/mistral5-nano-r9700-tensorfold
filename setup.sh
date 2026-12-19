@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Clones upstream TensorFold at the pinned commit, applies the 8-patch gfx1201 TP2 series,
-# verifies the exact patched tree hash, and builds mistral5-hip-server + all 29 gfx1201 .hsaco kernels.
+# Clones upstream TensorFold at the pinned commit, applies the 10-patch gfx1201 TP2 series,
+# verifies the exact patched tree hash, and builds mistral5-hip-server + all 33 gfx1201 .hsaco kernels.
 #
 # Usage:
 #   ./setup.sh [ENGINE_DIR]
@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo="https://github.com/ashhart/TensorFold.git"
 rev="afc940ec789cfa6236a10f82cd3294696c1c44dd"
 base_tree="224e0d80a4247040e5ccb02e0f339bce33474fca"
-patched_tree="3596cedef8c1e9930e96c0359dbc5a24cc56109d"
+patched_tree="20acfce84f4762751f14181f96d14ce3754222e3"
 want_zig="0.17.0"
 arch="gfx1201"
 jobs="${JOBS:-12}"
@@ -142,7 +142,7 @@ echo "setup.sh: building mistral5-hip-server & mistral5-verify (Zig $want_zig, $
     -Doptimize=ReleaseFast \
     "${hip_extra[@]}" \
     -j"$jobs"
-  echo "setup.sh: compiling 29 gfx1201 .hsaco kernel objects..."
+  echo "setup.sh: compiling 33 gfx1201 .hsaco kernel objects..."
   HIPCC="$hipcc" bash zig/kernels/hip/mistral5/build_kernels.sh zig-out/kernels
 )
 
@@ -150,7 +150,7 @@ bin="$engine/zig-out/bin/mistral5-hip-server"
 kernels_dir="$engine/zig-out/kernels"
 [ -x "$bin" ] || die "build left no $bin"
 hsaco_count=$(find "$kernels_dir" -maxdepth 1 -name '*.hsaco' | wc -l | tr -d ' ')
-[ "$hsaco_count" -ge 29 ] || die "expected 29 .hsaco files in $kernels_dir, found $hsaco_count"
+[ "$hsaco_count" -ge 33 ] || die "expected 33 .hsaco files in $kernels_dir, found $hsaco_count"
 
 echo "setup.sh: ready -> $bin ($hsaco_count .hsaco objects in $kernels_dir)"
 echo "setup.sh: next: ./run.sh start"

@@ -15,7 +15,8 @@ Reproducible, self-contained recipe for serving
 PCIe Gen5 x8/x8 P2P `25.17 GB/s` agg) with [TensorFold](https://github.com/ashhart/TensorFold):
 
 - **All-VRAM EXL3-INT8 quant (`39.88 GiB` verified / `<= 44.5 GiB` custom):** Pins [`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8`](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) (`3.25bpw`, `39.88 GiB`, oracle Mean KLD `0.007221`, Top-1 `95.31%`, `28.60 GiB / 31.86 GiB` steady VRAM per rank) while remaining compatible with custom `mistral5-exl3-v1` packs (`config/pack.sha256`). Zero host-RAM expert tiering.
-- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`302b4ca0`):** Clean 8-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = 3596cedef8c1e9930e96c0359dbc5a24cc56109d`, `29` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, `17/17` host test suites, `pr_check.py` 0 errors, zero AGPL code).
+- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`02a0325e`, Wave 14A–14C + Tekken v15 Tool Calling):** Clean 10-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = 20acfce84f4762751f14181f96d14ce3754222e3`, `33` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, `pr_check.py` 0 errors, zero AGPL code).
+- **Tekken v15 OpenAI tool calling (verified live with OpenCode `v2.5.1`):** Full OpenAI `tools` schema serialization (`[AVAILABLE_TOOLS]`), streaming/non-streaming `tool_calls` SSE deltas (`[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]`), and multi-turn `tool` result formatting — verified live on 2× R9700 with OpenCode `v2.5.1` (`13/13` structured tool calls including parallel calls, streaming `[THINK]` reasoning, and multi-turn file read/edit/unittest loops with `0` errors).
 - **512K (`512,000`-token) 3-tier NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), `kv_hot_blocks=2048` (`131,072` hot VRAM tokens) -> `1,536 MiB` Host LRU -> `O_DIRECT` NVMe SSD (`128 GiB` pool) + `15 GiB` host radix prompt cache.
 - **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand [`scripts/vision/pixtral_sidecar.py`](scripts/vision/pixtral_sidecar.py) (`--device cpu`, `dim = 3072`, **`0.00 GiB` steady-state GPU VRAM**; attach `vision.safetensors` from the base checkpoint or pass `VISION_MODEL_DIR`).
 - **Canonical BetterBench 0.6.1 parity:** Full publishable [`bench/bb-config.json`](bench/bb-config.json) (`20` passes/category, `3` warmup, `T=0.7`, cold nonce, `48` concurrency requests across `[1, 2, 4, 8, 16]`, `8` prefill runs / `2` warmup).
@@ -28,7 +29,7 @@ cd mistral5-nano-r9700-tensorfold
 ./run.sh start
 ```
 
-`./run.sh start` automatically checks ROCm/2× `gfx1201`, fetches and SHA-256-verifies the pinned Kusuriya `3.25bpw` checkpoint (`~40 GiB` into `$HOME/models`), clones/patches/builds TensorFold HIP + all `29` `.hsaco` kernels (`$HOME/src/tensorfold-mistral5`, requires Zig `0.17.0` and `hipcc`), starts the OpenAI-compatible server on `http://127.0.0.1:8080/v1`, and waits until `/v1/models` is healthy.
+`./run.sh start` automatically checks ROCm/2× `gfx1201`, fetches and SHA-256-verifies the pinned Kusuriya `3.25bpw` checkpoint (`~40 GiB` into `$HOME/models`), clones/patches/builds TensorFold HIP + all `33` `.hsaco` kernels (`$HOME/src/tensorfold-mistral5`, requires Zig `0.17.0` and `hipcc`), starts the OpenAI-compatible server on `http://127.0.0.1:8080/v1`, and waits until `/v1/models` is healthy.
 
 ```bash
 # Manage the running server
@@ -41,7 +42,7 @@ VISION_MODEL_DIR="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" ./run.sh start
 
 # Or run the individual steps manually
 ./fetch.sh "$HOME/models"                  # download & SHA-256 verify 39.88 GiB EXL3-INT8 pack
-./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 8 patches, build binary + 29 .hsaco
+./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 10 patches, build binary + 33 .hsaco
 ./run.sh start --foreground                # or run ./scripts/serve-r9700x2.sh directly
 ```
 
@@ -79,6 +80,7 @@ Measured on **2× AMD Radeon AI PRO R9700** (`gfx1201`, `300 W` stock, PCIe Gen5
 - **Live Pixtral Vision (`--vision-endpoint 127.0.0.1:18950`, CPU sidecar, `0.00 GiB` GPU VRAM):** `64×64` solid red PNG -> `red=True` (`pt=27, ct=31, wall=0.234s`).
 - **16K Needle (Hot VRAM):** `pt=17445, ttft=2.754s (6,334.4 tok/s), needle=True` (`COBALT-7741-PHOENIX`).
 - **3-Tier 512K NVMe KV Spill + Reload + Exact Needle Recall:** Forced `>9K` tokens through Host LRU -> `O_DIRECT` NVMe disk (`87 MiB` written to `tf_ml5_kv_*_0.bin`), reloaded and recalled exact needle (`needle=True`).
+- **OpenCode `v2.5.1` Agentic Tool Calling (`02a0325e` / Tekken v15 tool fix):** `13/13` structured OpenAI tool calls completed (`read`, `glob`, `write`, `edit`, `shell` — including parallel tool calls, streaming `[THINK]` reasoning, and multi-turn edits up to `15.8K` input tokens, `14/14` generated `unittest` cases passing, `0` malformed tool calls or HTTP errors).
 
 ### Signed Kit Receipts
 
@@ -92,9 +94,9 @@ _No signed `recipe` CLI receipts yet — see verified canonical BetterBench 0.6.
 
 - [run.sh](run.sh), [fetch.sh](fetch.sh), [setup.sh](setup.sh) — One-command lifecycle CLI (`start`/`stop`/`status`/`logs`/`check`), SHA-256 checkpoint fetcher, and TensorFold HIP `gfx1201` patch+build script.
 - [scripts/serve-r9700x2.sh](scripts/serve-r9700x2.sh) — Foreground 2× R9700 launcher wiring all verified `302b4ca0` flags and `ROCR_VISIBLE_DEVICES=0,1`.
-- [engine/patches/](engine/patches/README.md) — Clean 8-patch `git format-patch` series (`afc940ec..302b4ca0`, `git am` replay-verified to exact tree `3596cedef8c1e9930e96c0359dbc5a24cc56109d`).
+- [engine/patches/](engine/patches/README.md) — Clean 10-patch `git format-patch` series (`afc940ec..02a0325e`, `git am` replay-verified to exact tree `20acfce84f4762751f14181f96d14ce3754222e3`).
 - [hardware/r9700x2.toml](hardware/r9700x2.toml) — 2× AMD Radeon AI PRO R9700 (`gfx1201`, 300 W/card, `ROCR_VISIBLE_DEVICES=0,1`, TP2 P2P, NVMe pool) referencing verified [hardware/receipts/roofline-r9700x1.json](hardware/receipts/roofline-r9700x1.json).
-- [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 8-patch series (`302b4ca0`, tree `3596cede`), `tp = 2`, `context = 512000`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`, and `TF_POLICY`.
+- [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 10-patch series (`02a0325e`, tree `20acfce8`), `tp = 2`, `context = 512000`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`, and `TF_POLICY`.
 - [scripts/vision/pixtral_sidecar.py](scripts/vision/pixtral_sidecar.py) — Apache-2.0 CPU-default on-demand Pixtral 30-layer vision encoder sidecar (`dim = 3072`, `0.00 GiB` steady-state GPU VRAM).
 - [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py) — Two-phase BetterBench `0.6.1` runner (`--decode --prefill` + `--concurrency` + JSON merge) at `512,000` context.
 - [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md) — Verbatim BetterBench `0.6.1` parity report with JSON and HTML receipts (`bb_302b4ca0_{decode,prefill,conc}.{json,html}`).

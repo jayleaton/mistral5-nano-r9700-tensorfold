@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:57:29 +0700
+Subject: [PATCH 10/10] mistral5: harden Tekken v15 tool_chat streaming and
+ JSON edge cases
+
+---
+ zig/src/families/mistral5/tool_chat.zig | 67 +++++++++++++++++++++----
+ 1 file changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/mistral5/tool_chat.zig b/zig/src/families/mistral5/tool_chat.zig
+index 2c389cd1..c3a0bd46 100644
+--- a/zig/src/families/mistral5/tool_chat.zig
++++ b/zig/src/families/mistral5/tool_chat.zig
+@@ -14,8 +14,17 @@ pub fn appendJsonValue(a: Allocator, out: *std.ArrayList(u8), val: std.json.Valu
+             try out.appendSlice(a, try std.fmt.bufPrint(&b, "{d}", .{i}));
+         },
+         .float => |f| {
+-            var b: [64]u8 = undefined;
+-            try out.appendSlice(a, try std.fmt.bufPrint(&b, "{d}", .{f}));
++            if (std.math.isNan(f) or std.math.isInf(f)) {
++                try out.appendSlice(a, "null");
++            } else {
++                var b: [64]u8 = undefined;
++                const af = @abs(f);
++                const s = if (af == 0 or (af >= 1e-6 and af < 1e20))
++                    try std.fmt.bufPrint(&b, "{d}", .{f})
++                else
++                    try std.fmt.bufPrint(&b, "{e}", .{f});
++                try out.appendSlice(a, s);
++            }
+         },
+         .number_string => |s| try out.appendSlice(a, s),
+         .string => |s| try http.appendJsonEscaped(a, out, s),
+@@ -76,6 +85,7 @@ pub const ChatEmitter = struct {
+     cur_id: std.ArrayList(u8) = .empty,
+     cur_args: std.ArrayList(u8) = .empty,
+     stream_header_sent: bool = false,
++    stream_args_emitted: bool = false,
+     tool_index: u32 = 0,
+     gen_content: std.ArrayList(u8) = .empty,
+     gen_reason: std.ArrayList(u8) = .empty,
+@@ -180,11 +190,13 @@ pub const ChatEmitter = struct {
+         if (self.stream) {
+             try self.emitSseToolHeader(fd_opt, sink, self.tool_index, id, name, args);
+         } else {
+-            try self.tool_calls.append(self.a, .{
+-                .id = try self.a.dupe(u8, id),
+-                .name = try self.a.dupe(u8, name),
+-                .arguments = try self.a.dupe(u8, args),
+-            });
++            const id_d = try self.a.dupe(u8, id);
++            errdefer self.a.free(id_d);
++            const name_d = try self.a.dupe(u8, name);
++            errdefer self.a.free(name_d);
++            const args_d = try self.a.dupe(u8, args);
++            errdefer self.a.free(args_d);
++            try self.tool_calls.append(self.a, .{ .id = id_d, .name = name_d, .arguments = args_d });
+         }
+         self.tool_index += 1;
+     }
+@@ -193,7 +205,10 @@ pub const ChatEmitter = struct {
+         const name = std.mem.trim(u8, self.cur_name.items, " \t\r\n");
+         if (self.mode == .tool_args) {
+             if (self.stream) {
+-                if (self.stream_header_sent) self.tool_index += 1;
++                if (self.stream_header_sent) {
++                    if (!self.stream_args_emitted) try self.emitSseToolArgs(fd_opt, sink, self.tool_index, "{}");
++                    self.tool_index += 1;
++                }
+             } else if (name.len > 0) {
+                 var cid_buf: [32]u8 = undefined;
+                 const cid = try self.makeCallId(self.tool_index, &cid_buf);
+@@ -235,6 +250,7 @@ pub const ChatEmitter = struct {
+         self.cur_id.clearRetainingCapacity();
+         self.cur_args.clearRetainingCapacity();
+         self.stream_header_sent = false;
++        self.stream_args_emitted = false;
+     }
+ 
+     pub fn feedToken(self: *ChatEmitter, fd_opt: ?c_int, tk: *const tekken.Tekken, tok: u32, sink: ?*std.ArrayList(u8)) !void {
+@@ -245,7 +261,7 @@ pub const ChatEmitter = struct {
+                 return;
+             }
+             if (tok == chat_mod.Special.think_end) {
+-                self.mode = .normal;
++                if (self.mode == .think) self.mode = .normal;
+                 return;
+             }
+             if (tok == chat_mod.Special.tool_calls) {
+@@ -282,7 +298,10 @@ pub const ChatEmitter = struct {
+             .tool_name => try self.cur_name.appendSlice(self.a, piece),
+             .tool_call_id => try self.cur_id.appendSlice(self.a, piece),
+             .tool_args => if (self.stream) {
+-                if (self.stream_header_sent) try self.emitSseToolArgs(fd_opt, sink, self.tool_index, piece);
++                if (self.stream_header_sent) {
++                    try self.emitSseToolArgs(fd_opt, sink, self.tool_index, piece);
++                    self.stream_args_emitted = true;
++                }
+             } else try self.cur_args.appendSlice(self.a, piece),
+         }
+     }
+@@ -351,11 +370,37 @@ test "tool_chat: ChatEmitter parses Tekken v15 tool calls in streaming and non-s
+ 
+ test "tool_chat: serializeToolsJson strips function.strict and preserves schema" {
+     const a = std.testing.allocator;
+-    const raw = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"strict\":true,\"parameters\":{\"type\":\"object\"}}}]";
++    const raw =
++        "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"strict\":true," ++
++        "\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"maximum\":1e308,\"minimum\":0.5}}}}} ]";
+     var p = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+     defer p.deinit();
+     const out = (try serializeToolsJson(a, p.value)).?;
+     defer a.free(out);
+     try std.testing.expect(std.mem.indexOf(u8, out, "\"strict\"") == null);
+     try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"bash\"") != null);
++    try std.testing.expect(std.mem.indexOf(u8, out, "1e308") != null);
++    try std.testing.expect(std.mem.indexOf(u8, out, "0.5") != null);
++}
++
++test "tool_chat: streaming empty ARGS emits {} and ignores stray [/THINK]" {
++    const a = std.testing.allocator;
++    const tk_json =
++        \\{"config":{"default_num_special_tokens":40,"default_vocab_size":42},
++        \\"special_tokens":[],
++        \\"vocab":[{"rank":0,"token_bytes":"cGluZw=="},{"rank":1,"token_bytes":"eyJhIjoxfQ=="}]}
++    ;
++    var tk = try tekken.Tekken.parse(a, tk_json);
++    defer tk.deinit();
++    // [TOOL_CALLS] ping [ARGS] [TOOL_CALLS] ping [ARGS] [/THINK] {"a":1}
++    const seq = [_]u32{ 9, 40, 32, 9, 40, 32, 35, 41 };
++    var ss = ChatEmitter.init(a, 9, "m", true, true);
++    defer ss.deinit();
++    var sse: std.ArrayList(u8) = .empty;
++    defer sse.deinit(a);
++    for (seq) |t| try ss.feedToken(null, &tk, t, &sse);
++    try ss.finish(null, &sse);
++    try std.testing.expectEqual(@as(u32, 2), ss.tool_index);
++    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"index\":0,\"function\":{\"arguments\":\"{}\"}") != null);
++    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"index\":1,\"function\":{\"arguments\":\"{\\\"a\\\":1}\"}") != null);
+ }
