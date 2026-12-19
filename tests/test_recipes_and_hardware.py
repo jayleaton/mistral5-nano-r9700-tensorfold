@@ -16,11 +16,9 @@ from tensorfold_testkit.gates import hashes
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KIT_REV = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
 ENGINE_REV = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-ENGINE_TREE = "4bb360d2ce6086a34bc1a20280d51fa793f184b6"
+ENGINE_TREE = "3596cedef8c1e9930e96c0359dbc5a24cc56109d"
 WEIGHTS_REV = "791d8242d4a87ee782be21033d3b712e08f8886c"
-EXPECTED_POLICY = (
-    "exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152"
-)
+EXPECTED_POLICY = "exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on"
 
 
 class HardwareAndRecipeTest(unittest.TestCase):
@@ -34,6 +32,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         self.assertAlmostEqual(hw.memory_gib or 0.0, 31.86, places=2)
         self.assertFalse(hw.unified)
         self.assertEqual(hw.transport, "pcie-p2p")
+        self.assertEqual(hw.multi_card_env, {"ROCR_VISIBLE_DEVICES": "0,1"})
         self.assertEqual(hw.power.get("limit_w"), 300)
         self.assertTrue(hw.nvme)
         self.assertEqual(hw.nvme.get("ram_cache_gib"), 16)
@@ -66,7 +65,7 @@ class HardwareAndRecipeTest(unittest.TestCase):
         self.assertEqual(recipe.ships, ("default",))
         self.assertEqual(recipe.engines["hip"].rev, ENGINE_REV)
         self.assertEqual(recipe.engines["hip"].tree, ENGINE_TREE)
-        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["hip"].series)), 6)
+        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["hip"].series)), 8)
         self.assertEqual(recipe.data["weights"]["rev"], WEIGHTS_REV)
         self.assertEqual(recipe.data["weights"]["sha256"], "config/kusuriya-3.25bpw.sha256")
         self.assertEqual(recipe.model_exacts.modalities, ("text", "image"))
@@ -101,10 +100,12 @@ class HardwareAndRecipeTest(unittest.TestCase):
         ctx_idx = rendered.args.index("--context")
         self.assertEqual(rendered.args[ctx_idx + 1], "512000")
         self.assertIn("--vision", rendered.args)
+        self.assertIn("--vision-endpoint", rendered.args)
         self.assertIn("--prompt-cache-disk", rendered.args)
         self.assertIn("--prompt-cache-gib", rendered.args)
         self.assertIn("--mtp-depth", rendered.args)
         self.assertIn("--mtp-shortlist", rendered.args)
+        self.assertEqual(rendered.env.get("ROCR_VISIBLE_DEVICES"), "0,1")
         self.assertEqual(rendered.env.get("TF_POLICY"), EXPECTED_POLICY)
 
         # Verify kit roofline scaling across TP=2 ranks

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 10:44:20 +0700
-Subject: [PATCH 1/6] Add mistral5 Flash 92-layer family with 450K KV, MTP3,
+Subject: [PATCH 1/8] Add mistral5 Flash 92-layer family with 450K KV, MTP3,
  and Pixtral vision
 
 ---

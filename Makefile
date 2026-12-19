@@ -2,7 +2,7 @@
 KIT_DIR ?= ../tensorfold-recipe-kit
 RUFF ?= $(shell command -v ruff >/dev/null 2>&1 && echo ruff || echo uvx ruff@0.17.6)
 PYTEST ?= $(shell command -v pytest >/dev/null 2>&1 && echo pytest || echo uvx pytest)
-SHELL_SCRIPTS := scripts/check-public.sh bench/run_betterbench.sh
+SHELL_SCRIPTS := scripts/check-public.sh scripts/serve-r9700x2.sh bench/run_betterbench.sh
 PYTHONPATH_KIT := $(KIT_DIR)/kit:$(KIT_DIR)/testkit/src
 
 .PHONY: check check-full lint shell hygiene test kit-check

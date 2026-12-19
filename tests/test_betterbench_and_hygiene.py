@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 import sys
 import tempfile
 import unittest
@@ -130,6 +131,37 @@ class BetterBenchAndHygieneTest(unittest.TestCase):
             if line.strip() and not line.strip().startswith("#")
         ]
         self.assertEqual(len(kusuriya_lines), 11)
+
+    def test_committed_302b4ca0_betterbench_receipts_verify(self) -> None:
+        rdir = REPO_ROOT / "results"
+        dec_raw = tk_bb.load(rdir / "bb_302b4ca0_decode.json")
+        dec = tk_bb.summarize(dec_raw)
+        self.assertEqual(dec["betterbench_version"], "0.6.1")
+        self.assertEqual(dec["single_stream"]["ok"], 160)
+        self.assertEqual(dec["single_stream"]["total"], 160)
+        weights = dec_raw["config"]["weights"]
+        cat_meds = {
+            k: statistics.median([r["decode_tps"] for r in runs if r.get("ok")])
+            for k, runs in dec_raw["single_stream"].items()
+        }
+        weighted = sum(weights[k] * cat_meds[k] for k in weights)
+        self.assertAlmostEqual(weighted, 152.33, places=1)
+        self.assertAlmostEqual(dec["single_stream"]["by_category"]["code"], 155.13, places=1)
+        self.assertAlmostEqual(dec["single_stream"]["by_category"]["chat"], 139.6, places=1)
+        self.assertAlmostEqual(dec["single_stream"]["by_category"]["json"], 174.88, places=1)
+        self.assertAlmostEqual(dec["single_stream"]["by_category"]["math"], 169.52, places=1)
+
+        pf = tk_bb.summarize(tk_bb.load(rdir / "bb_302b4ca0_prefill.json"))
+        by_depth = {row["target_depth"]: row["pp_tps_med"] for row in pf["prefill"]}
+        self.assertAlmostEqual(by_depth[8000], 6227.4, places=1)
+        self.assertAlmostEqual(by_depth[64000], 6031.8, places=1)
+        self.assertAlmostEqual(by_depth[128000], 5951.03, places=1)
+
+        conc = tk_bb.summarize(tk_bb.load(rdir / "bb_302b4ca0_conc.json"))
+        self.assertEqual(sum(row["ok"] for row in conc["concurrency"]), 240)
+        by_lvl = {row["level"]: row["aggregate_tps"] for row in conc["concurrency"]}
+        self.assertAlmostEqual(by_lvl[1], 145.95, places=1)
+        self.assertAlmostEqual(by_lvl[16], 406.35, places=1)
 
 
 if __name__ == "__main__":

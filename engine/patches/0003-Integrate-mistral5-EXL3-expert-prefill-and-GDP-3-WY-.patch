@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 11:01:43 +0700
-Subject: [PATCH 3/6] Integrate mistral5 EXL3 expert/prefill and GDP-3 WY CUDA
+Subject: [PATCH 3/8] Integrate mistral5 EXL3 expert/prefill and GDP-3 WY CUDA
  kernels
 
 ---

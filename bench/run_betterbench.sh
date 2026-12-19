@@ -14,9 +14,9 @@
 #   MODEL_NAME      Served model name (default: mistral5-nano)
 #   TARGET_HW       Hardware label (default: r9700-x2)
 #   TP_DEGREE       Tensor-parallel degree (default: 2)
-#   ENGINE_NOTE     Engine provenance note (default: tensorfold-mistral5-hip)
+#   ENGINE_NOTE     Engine provenance note (default: tensorfold-mistral5-hip-302b4ca0)
 #   QUANT_NOTE      Quant provenance note (default: kusuriya-exl3-int8-3.25bpw)
-#   POLICY_NOTE     Policy provenance note (default: exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152)
+#   POLICY_NOTE     Policy provenance note (default: exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on)
 #   POWER_NOTE      Clock/power provenance note (default: 300W-0mV)
 #   MTP_NOTE        MTP depth note (default: 3)
 #   MAX_MODEL_LEN   Max context length passed to BetterBench (default: 512000)
@@ -33,9 +33,9 @@ ENDPOINT="${ENDPOINT:-http://127.0.0.1:8080/v1}"
 MODEL_NAME="${MODEL_NAME:-mistral5-nano}"
 TARGET_HW="${TARGET_HW:-r9700-x2}"
 TP_DEGREE="${TP_DEGREE:-2}"
-ENGINE_NOTE="${ENGINE_NOTE:-tensorfold-mistral5-hip}"
+ENGINE_NOTE="${ENGINE_NOTE:-tensorfold-mistral5-hip-302b4ca0}"
 QUANT_NOTE="${QUANT_NOTE:-kusuriya-exl3-int8-3.25bpw}"
-POLICY_NOTE="${POLICY_NOTE:-exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152}"
+POLICY_NOTE="${POLICY_NOTE:-exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on}"
 POWER_NOTE="${POWER_NOTE:-300W-0mV}"
 MTP_NOTE="${MTP_NOTE:-3}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-512000}"

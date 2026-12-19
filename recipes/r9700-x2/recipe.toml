@@ -1,8 +1,8 @@
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on 2x AMD Radeon AI PRO R9700 (gfx1201, 63.72 GiB TP2).
-# Immediate bring-up quant: kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 (3.25bpw, 39.88 GiB, KLD 0.007221),
-# also compatible with custom mistral5-exl3-v1 packs (config/pack.sha256).
-# Applies all proven Qwen 1x R9700 HIP learnings (exl3_int8, hc_i8, head_screen, 500K kv=nvme, prompt cache,
-# stock 300 W / 0 mV clocks, xgrammar, canonical BetterBench 0.6.1) + Pixtral vision ON by default.
+# Verified on engine commit 302b4ca0 (8-patch series on upstream afc940ec, tree 3596cede) with
+# kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 (3.25bpw, 39.88 GiB, KLD 0.007221),
+# 512K context + 3-tier NVMe KV offload, Pixtral CPU vision sidecar (0.00 GiB GPU VRAM),
+# graphed MTP3 + 49,152-row draft shortlist, direct VRAM P2P AllReduce, and canonical BetterBench 0.6.1.
 
 [recipe]
 name = "mistral5-nano-r9700-x2"
@@ -21,14 +21,14 @@ schema = 2
 [engine.hip]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-tree = "4bb360d2ce6086a34bc1a20280d51fa793f184b6"
+tree = "3596cedef8c1e9930e96c0359dbc5a24cc56109d"
 series = ["patches"]
 
 [engine.hip.build]
 vars = { HIPCC = "/opt/rocm/bin/hipcc", ARCH = "gfx1201", JOBS = "12" }
 executables = ["HIPCC"]
 steps = [
-    ["zig", "build", "compile-mistral5-hip", "-Dhip=true", "-Dhipcc={HIPCC}", "-Dhip-arch={ARCH}", "-j{JOBS}"],
+    ["zig", "build", "compile-mistral5-hip", "-Dhip=true", "-Dhipcc={HIPCC}", "-Dhip-arch={ARCH}", "-Doptimize=ReleaseFast", "-j{JOBS}"],
     ["bash", "zig/kernels/hip/mistral5/build_kernels.sh", "zig-out/kernels"],
 ]
 outputs = [
@@ -40,6 +40,29 @@ outputs = [
     "zig-out/kernels/mistral5_mqa.hsaco",
     "zig-out/kernels/mistral5_exl3.hsaco",
     "zig-out/kernels/mistral5_exl3_mul24.hsaco",
+    "zig-out/kernels/mistral5_wave2.hsaco",
+    "zig-out/kernels/mistral5_wave3.hsaco",
+    "zig-out/kernels/mistral5_wave4_decode.hsaco",
+    "zig-out/kernels/mistral5_wave4_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave5_decode.hsaco",
+    "zig-out/kernels/mistral5_wave5_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave6_decode.hsaco",
+    "zig-out/kernels/mistral5_wave6_prefill_gemm.hsaco",
+    "zig-out/kernels/mistral5_wave6_prefill_gdp.hsaco",
+    "zig-out/kernels/mistral5_wave7_decode.hsaco",
+    "zig-out/kernels/mistral5_wave7_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave8_decode.hsaco",
+    "zig-out/kernels/mistral5_wave8_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave9_decode.hsaco",
+    "zig-out/kernels/mistral5_wave9_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave10_decode.hsaco",
+    "zig-out/kernels/mistral5_wave10_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave10_batch.hsaco",
+    "zig-out/kernels/mistral5_wave11_decode.hsaco",
+    "zig-out/kernels/mistral5_wave11_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave12_decode.hsaco",
+    "zig-out/kernels/mistral5_wave12_p2p_batch.hsaco",
+    "zig-out/kernels/mistral5_wave13_wmma_batch.hsaco",
 ]
 
 # Structured outputs & required tool calls (proven on Qwen4 1x R9700 release).
@@ -77,8 +100,7 @@ replicate = ["kv_heads"]
 
 [model.roofline]
 # Exact metadata-derived active FLOPs/tok (10.293 GFLOP linear + 0.302 DSA @ 8K) and Kusuriya 3.25bpw EXL3-INT8
-# decode bytes (3.25 bpw routed experts + 6.0 bpw trunk + int8_w32 lm_head = 4.36 GB/tok across TP2;
-# custom mistral5-exl3-v1 3.70 bpw pack is 4.41 GB/tok).
+# decode bytes (3.25 bpw routed experts + 6.0 bpw trunk + int8_w32 lm_head = 4.36 GB/tok across TP2).
 prefill_fp8_gflops_per_tok = 10.6
 decode_active_bytes_gb = 4.36
 
@@ -118,7 +140,7 @@ precision = "fp8"
 bound = "dram"
 
 [weights]
-# Kusuriya 3.25bpw bring-up pin (branch 3.25bpw); base checkpoint & custom pack hashes live in
+# Kusuriya 3.25bpw verified checkpoint (branch 3.25bpw); base checkpoint & custom pack hashes live in
 # config/weights.sha256 and config/pack.sha256.
 rev = "791d8242d4a87ee782be21033d3b712e08f8886c"
 sha256 = "config/kusuriya-3.25bpw.sha256"
@@ -165,17 +187,17 @@ probe_min = 5
 
 [profile.default]
 topology = { tensor = 2 }
-# 500K (512,000-token) context with NVMe KV offload ON by default, proven Qwen 1x R9700 HIP policy
-# (exl3_int8 + hc_i8 + head_screen + kv=nvme + 15 GiB host radix prompt cache), native MTP3 with
-# lossless 49,152-row draft shortlist, and Pixtral 30-layer vision ON by default (CPU sidecar, 0 GiB VRAM).
+# Exact verified 302b4ca0 production launch flags: 512K context + 3-tier NVMe KV (2048 hot blocks = 131K hot VRAM),
+# 16 concurrent slots, graphed MTP3 + 49,152-row draft shortlist, direct P2P VRAM AllReduce, and Pixtral CPU vision sidecar.
 context = 512000
 parallel = 16
-flags = { no-update-check = true, vision = true, prompt-cache-disk = "prompt-cache", prompt-cache-gib = "15", mtp-depth = 3, mtp-shortlist = 49152 }
-settings = { TF_POLICY = "exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=256,mtp=on,mtp_shortlist=49152" }
+flags = { no-update-check = true, vision = true, vision-endpoint = "127.0.0.1:18950", prompt-cache-disk = "prompt-cache", prompt-cache-gib = "15", mtp-depth = 3, mtp-shortlist = 49152 }
+settings = { TF_POLICY = "exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on" }
 
 [[switch]]
 name = "TF_POLICY"
 kind = "product"
-reason = "Applies proven Qwen 1x R9700 gfx1201 HIP levers (exl3_int8 WMMA, hc_i8, head_screen, 500K kv=nvme with 1536 MiB host LRU + 256 hot blocks) plus MTP3 49K draft shortlist"
+reason = "Verified 302b4ca0 gfx1201 TP2 policy: EXL3-INT8 WMMA prefill/decode, 3-tier 512K NVMe KV (1536 MiB host LRU + 2048 hot VRAM blocks), static HIP graphs, and direct P2P VRAM AllReduce"
 doc = "README.md#configuration-highlights"
 hardware = ["r9700x2"]
+receipt = "results/BETTERBENCH_302b4ca0.md"

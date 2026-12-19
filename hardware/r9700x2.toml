@@ -1,4 +1,4 @@
-# Two AMD Radeon AI PRO R9700 cards (32 GiB GDDR6 each, RDNA4, gfx1201) in one host over PCIe.
+# Two AMD Radeon AI PRO R9700 cards (32 GiB GDDR6 each, RDNA4, gfx1201) in one host over PCIe Gen5 x8/x8 P2P.
 [chip]
 arch = "gfx1201"
 gpu = "gfx1201"
@@ -12,7 +12,8 @@ unified = false
 transport = "pcie-p2p"
 numa = "same-node"
 env = {}
-multi_card_env = {}
+# Pin the two discrete R9700 cards and hide any integrated GPU (e.g. 2 GiB gfx1036 iGPU).
+multi_card_env = { ROCR_VISIBLE_DEVICES = "0,1" }
 
 [memory]
 # Free VRAM floor on the emptiest card.
@@ -50,4 +51,4 @@ dram_gbps = 631.9
 l2_gbps = 7498.4
 
 [bench]
-note = "publish same-host ABBA medians only; asymmetric PCIe slots (e.g. Gen5 x8 + Gen5 x4) cap TP2 prefill collectives below pure silicon compute roofs"
+note = "publish same-host ABBA or canonical BetterBench 0.6.1 medians; measured PCIe Gen5 x8/x8 P2P aggregate is 25.17 GB/s (comm=P2P-VRAM)"
