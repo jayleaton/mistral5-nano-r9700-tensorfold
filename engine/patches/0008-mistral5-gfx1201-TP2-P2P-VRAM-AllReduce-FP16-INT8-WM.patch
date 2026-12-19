@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 16:31:45 +0700
-Subject: [PATCH 8/8] mistral5: gfx1201 TP2 P2P VRAM AllReduce, FP16/INT8 WMMA,
- and batched MTP
+Subject: [PATCH 08/10] mistral5: gfx1201 TP2 P2P VRAM AllReduce, FP16/INT8
+ WMMA, and batched MTP
 
 ---
  zig/kernels/hip/mistral5/build_kernels.sh     |  17 +

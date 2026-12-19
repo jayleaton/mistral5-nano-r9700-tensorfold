@@ -218,14 +218,14 @@ cmd_start() {
   fi
   [ -d "$MODEL_DIR" ] || die "MODEL_DIR does not exist: $MODEL_DIR"
 
-  # 2. Ensure engine binary + 29 .hsaco kernels are built
+  # 2. Ensure engine binary + 33 .hsaco kernels are built
   if [ -z "$SERVER_BIN" ]; then
     SERVER_BIN="$ENGINE_DIR/zig-out/bin/mistral5-hip-server"
   fi
   if [ -z "$KERNELS_DIR" ]; then
     KERNELS_DIR="$ENGINE_DIR/zig-out/kernels"
   fi
-  if [ ! -x "$SERVER_BIN" ] || [ ! -f "$KERNELS_DIR/mistral5_wave13_wmma_batch.hsaco" ]; then
+  if [ ! -x "$SERVER_BIN" ] || [ ! -f "$KERNELS_DIR/mistral5_wave14_prefill_mqa.hsaco" ]; then
     say "engine not built yet at $ENGINE_DIR — running ./setup.sh..."
     "$here/setup.sh" "$ENGINE_DIR"
   fi
