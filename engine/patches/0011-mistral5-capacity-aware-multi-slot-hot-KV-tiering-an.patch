@@ -1,0 +1,400 @@
+From 1be59b77c192e42e86f5fd70566d25c5bea5520f Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 19:23:19 +0700
+Subject: [PATCH 11/13] mistral5: capacity-aware multi-slot hot KV tiering and
+ bounds safety
+
+---
+ zig/src/families/mistral5/hip_batch.zig     | 22 +++++-
+ zig/src/families/mistral5/hip_batch_mtp.zig |  4 +-
+ zig/src/families/mistral5/hip_comm.zig      | 69 +++++++++---------
+ zig/src/families/mistral5/hip_loader.zig    | 14 ++--
+ zig/src/families/mistral5/hip_sched.zig     | 79 +++++++++++++++++++--
+ zig/src/families/mistral5/hip_server.zig    | 18 +++--
+ zig/src/families/mistral5/http_util.zig     | 11 +++
+ zig/src/families/mistral5/mistral5.zig      |  2 +
+ 8 files changed, 159 insertions(+), 60 deletions(-)
+
+diff --git a/zig/src/families/mistral5/hip_batch.zig b/zig/src/families/mistral5/hip_batch.zig
+index 45ac04f0..9f59d542 100644
+--- a/zig/src/families/mistral5/hip_batch.zig
++++ b/zig/src/families/mistral5/hip_batch.zig
+@@ -35,13 +35,29 @@ pub fn forwardBatchDecode(eng: anytype, items: []const BatchItem, out_tokens: []
+     }
+     const is_tiered = (eng.policy.kv_mode != .device);
+     if (is_tiered) {
++        var any_cold = false;
+         for (items) |it| {
+-            if (it.pos >= eng.ranks[0].slots[it.slot].slot_hot_tokens) {
+-                for (items, 0..) |x, i| {
++            if (it.pos >= eng.ranks[0].slots[it.slot].slot_hot_tokens) { any_cold = true; break; }
++        }
++        if (any_cold) {
++            var hot_items: [16]BatchItem = undefined;
++            var hot_map: [16]usize = undefined;
++            var n_hot: usize = 0;
++            for (items, 0..) |x, i| {
++                if (x.pos >= eng.ranks[0].slots[x.slot].slot_hot_tokens) {
+                     out_tokens[i] = try eng.forwardTokenSlot(x.slot, x.token_id, x.pos, null, true, x.temperature, x.top_k, x.top_p, x.min_p, x.rng);
++                } else {
++                    hot_items[n_hot] = x;
++                    hot_map[n_hot] = i;
++                    n_hot += 1;
+                 }
+-                return;
+             }
++            if (n_hot > 0) {
++                var hot_out: [16]u32 = undefined;
++                try forwardBatchDecode(eng, hot_items[0..n_hot], hot_out[0..n_hot]);
++                for (0..n_hot) |hi| out_tokens[hot_map[hi]] = hot_out[hi];
++            }
++            return;
+         }
+     }
+ 
+diff --git a/zig/src/families/mistral5/hip_batch_mtp.zig b/zig/src/families/mistral5/hip_batch_mtp.zig
+index 9212e7a8..041a1a15 100644
+--- a/zig/src/families/mistral5/hip_batch_mtp.zig
++++ b/zig/src/families/mistral5/hip_batch_mtp.zig
+@@ -523,9 +523,9 @@ fn refreshAllSlotsMtpCacheBatch(eng: anytype, items: []const BatchMtpItem, M: us
+             mp[r * 6 + 2] = mc.v_cache; mp[r * 6 + 3] = mc.v_scale;
+             mp[r * 6 + 4] = mc.k_idx_cache; mp[r * 6 + 5] = mc.k_idx_scale;
+         }
+-        try stageHtod(eng, rk, rk.batch_mtp_aux + 32512, 95488, std.mem.sliceAsBytes(snap_ptrs[0..tot]));
++        try stageHtod(eng, rk, rk.batch_mtp_aux + 33280, 95488, std.mem.sliceAsBytes(snap_ptrs[0..tot]));
+         {
+-            var pd = rk.norm_buf; var pp = rk.batch_mtp_aux + 32512; var pi = rk.batch_mtp_aux + 64;
++            var pd = rk.norm_buf; var pp = rk.batch_mtp_aux + 33280; var pi = rk.batch_mtp_aux + 64;
+             var pb = rows; var pm: i32 = 1; var pdim = dim; var pmode: i32 = 0;
+             var gargs = [_]?*anyopaque{ &pd, &pp, &pi, &pb, &pm, &pdim, &pmode };
+             try eng.hip.launchOn(rk.stream, rk.k.w10_bf16_rows_ptrs, .{ (eng.cfg.dim + 255) / 256, @intCast(tot), 1 }, .{ 256, 1, 1 }, 0, &gargs);
+diff --git a/zig/src/families/mistral5/hip_comm.zig b/zig/src/families/mistral5/hip_comm.zig
+index d45f9074..2d013f07 100644
+--- a/zig/src/families/mistral5/hip_comm.zig
++++ b/zig/src/families/mistral5/hip_comm.zig
+@@ -514,44 +514,47 @@ pub fn finishMqaTieredPrefillAllRanks(
+     const mqa_layer_idx = eng.ranks[0].layers[li].mqa_state_idx;
+     const pscale_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd_u)));
+ 
+-    for (0..rows_u) |r| {
+-        const seq_len: usize = @as(usize, start_pos) + r + 1;
+-        if (has_indexer and use_sparse and seq_len > topk_u) {
++    const tile_rows: usize = 64;
++    const tile_topk = try eng.a.alloc(i32, @min(rows_u, tile_rows) * topk_u);
++    defer eng.a.free(tile_topk);
++    var r0: usize = 0;
++    while (r0 < rows_u) {
++        const sub = @min(tile_rows, rows_u - r0);
++        if (has_indexer and use_sparse and @as(usize, start_pos) + r0 + sub > topk_u) {
+             const rk0 = &eng.ranks[0];
+             try eng.hip.setDevice(rk0.device_id);
+-            try eng.hip.dtohAsync(std.mem.sliceAsBytes(eng.host_topk_buf), rk0.topk_indices_buf + r * topk_u * 4, rk0.stream);
++            try eng.hip.dtohAsync(std.mem.sliceAsBytes(tile_topk[0 .. sub * topk_u]), rk0.topk_indices_buf + r0 * topk_u * 4, rk0.stream);
+             try eng.hip.syncStream(rk0.stream);
+-        } else {
+-            const n_act = @min(seq_len, topk_u);
+-            const s0 = seq_len - n_act;
+-            for (0..topk_u) |i| eng.host_topk_buf[i] = if (i < n_act) @intCast(s0 + i) else -1;
+         }
+-        const n_act = try eng.kv_stores[slot].gatherPositions(mqa_layer_idx, eng.host_topk_buf, eng.host_gather_k, eng.host_gather_ks, eng.host_gather_v, eng.host_gather_vs);
+-        for (eng.ranks) |*rk| {
+-            try eng.hip.setDevice(rk.device_id);
+-            const mc = &rk.slots[slot].mqa_caches[mqa_layer_idx];
+-            const q_total: usize = rk.dims.mqa_heads * hd_u;
+-            try eng.hip.htodAsync(mc.compact_k, eng.host_gather_k[0 .. n_act * hd_u], rk.stream);
+-            try eng.hip.htodAsync(mc.compact_ks, std.mem.sliceAsBytes(eng.host_gather_ks[0..n_act]), rk.stream);
+-            try eng.hip.htodAsync(mc.compact_v, eng.host_gather_v[0 .. n_act * hd_u], rk.stream);
+-            try eng.hip.htodAsync(mc.compact_vs, std.mem.sliceAsBytes(eng.host_gather_vs[0..n_act]), rk.stream);
+-            var pq = rk.mqa_q + r * q_total * 2;
+-            var pkc = mc.compact_k;
+-            var pks = mc.compact_ks;
+-            var pvc = mc.compact_v;
+-            var pvs = mc.compact_vs;
+-            var po = rk.mqa_out + r * q_total * 2;
+-            var pnact: i32 = @intCast(n_act);
+-            var pnh: i32 = @intCast(rk.dims.mqa_heads);
+-            var phd = hd;
+-            var pscale = pscale_val;
+-            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &pnact, &pnh, &phd, &pscale };
+-            try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_decode_compact_fp8, .{ rk.dims.mqa_heads, 1, 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
+-        }
+-        for (eng.ranks) |*rk| {
+-            try eng.hip.setDevice(rk.device_id);
+-            try eng.hip.syncStream(rk.stream);
++        for (0..sub) |bi| {
++            const r = r0 + bi;
++            const seq_len: usize = @as(usize, start_pos) + r + 1;
++            const pos_slice: []const i32 = if (has_indexer and use_sparse and seq_len > topk_u)
++                tile_topk[bi * topk_u .. (bi + 1) * topk_u]
++            else blk: {
++                const n_act = @min(seq_len, topk_u);
++                const s0 = seq_len - n_act;
++                for (0..topk_u) |i| eng.host_topk_buf[i] = if (i < n_act) @intCast(s0 + i) else -1;
++                break :blk eng.host_topk_buf;
++            };
++            const n_act = try eng.kv_stores[slot].gatherPositions(mqa_layer_idx, pos_slice, eng.host_gather_k, eng.host_gather_ks, eng.host_gather_v, eng.host_gather_vs);
++            for (eng.ranks) |*rk| {
++                try eng.hip.setDevice(rk.device_id);
++                const mc = &rk.slots[slot].mqa_caches[mqa_layer_idx];
++                const q_total: usize = rk.dims.mqa_heads * hd_u;
++                try eng.hip.htodAsync(mc.compact_k, eng.host_gather_k[0 .. n_act * hd_u], rk.stream);
++                try eng.hip.htodAsync(mc.compact_ks, std.mem.sliceAsBytes(eng.host_gather_ks[0..n_act]), rk.stream);
++                try eng.hip.htodAsync(mc.compact_v, eng.host_gather_v[0 .. n_act * hd_u], rk.stream);
++                try eng.hip.htodAsync(mc.compact_vs, std.mem.sliceAsBytes(eng.host_gather_vs[0..n_act]), rk.stream);
++                var pq = rk.mqa_q + r * q_total * 2; var pkc = mc.compact_k; var pks = mc.compact_ks;
++                var pvc = mc.compact_v; var pvs = mc.compact_vs; var po = rk.mqa_out + r * q_total * 2;
++                var pnact: i32 = @intCast(n_act); var pnh: i32 = @intCast(rk.dims.mqa_heads); var phd = hd; var pscale = pscale_val;
++                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &pnact, &pnh, &phd, &pscale };
++                try eng.hip.launchOn(rk.stream, rk.k.sparse_mqa_decode_compact_fp8, .{ rk.dims.mqa_heads, 1, 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
++            }
++            for (eng.ranks) |*rk| { try eng.hip.setDevice(rk.device_id); try eng.hip.syncStream(rk.stream); }
+         }
++        r0 += sub;
+     }
+     for (eng.ranks) |*rk| {
+         try eng.hip.setDevice(rk.device_id);
+diff --git a/zig/src/families/mistral5/hip_loader.zig b/zig/src/families/mistral5/hip_loader.zig
+index af2bc906..8c4fd2f7 100644
+--- a/zig/src/families/mistral5/hip_loader.zig
++++ b/zig/src/families/mistral5/hip_loader.zig
+@@ -113,8 +113,8 @@ pub fn allocRuntimeBuffers(eng: anytype) !void {
+         const s_bytes: usize = gdp_h * cfg.gdp.qk_head_dim * cfg.gdp.v_head_dim * 4;
+ 
+         for (rk.slots, 0..) |*sl, si| {
+-            const s_max: u32 = if (si == 0) eng.max_seq else @min(eng.max_seq, 32_768);
+-            const s_hot: u32 = if (si == 0) hot_tokens else @min(hot_tokens, 16_384);
++            const s_max: u32 = if (si == 0) eng.max_seq else if (si == 1) @min(eng.max_seq, 262_144) else if (si < 4) @min(eng.max_seq, 131_072) else if (si < 8) @min(eng.max_seq, 32_768) else @min(eng.max_seq, 8_192);
++            const s_hot: u32 = @min(s_max, if (si < 2) hot_tokens else if (si < 4) @min(hot_tokens, 65_536) else if (si < 8) @min(hot_tokens, 16_384) else @min(hot_tokens, 8_192));
+             sl.slot_max_seq = s_max;
+             sl.slot_hot_tokens = s_hot;
+             for (sl.gdp_states) |*st| {
+@@ -223,7 +223,7 @@ pub fn allocRuntimeBuffers(eng: anytype) !void {
+         rk.batch_gdp_ptrs = rk.batch_ptrs + b_max * 6 * 8;
+         rk.batch_mqa_ptrs = rk.batch_gdp_ptrs + n_gdp_l * b_max * 4 * 8;
+         rk.batch_pos = try rk.trackAlloc(&eng.hip, b_max * 4);
+-        rk.batch_mtp_aux = try rk.trackAlloc(&eng.hip, 32768);
++        rk.batch_mtp_aux = try rk.trackAlloc(&eng.hip, 40960);
+         rk.batch_meta_host = try eng.hip.hostAllocCoherent(131072);
+         rk.sk_done_cnt = try rk.trackAlloc(&eng.hip, 1024 * 4);
+         try eng.hip.zero(rk.sk_done_cnt, 1024 * 4);
+@@ -243,11 +243,9 @@ pub fn allocRuntimeBuffers(eng: anytype) !void {
+         eng.kv_stores = try eng.a.alloc(kv_nvme.TieredKvStore, eng.num_slots);
+         for (eng.kv_stores, 0..) |*st, si| {
+             errdefer for (0..si) |j| eng.kv_stores[j].deinit();
+-            st.* = try kv_nvme.TieredKvStore.init(eng.a, .{
+-                .mode = eng.policy.kv_mode, .num_layers = n_mqa_all, .max_seq = eng.max_seq,
+-                .head_dim = hd, .hot_blocks_per_layer = eng.policy.kv_hot_blocks,
+-                .host_mib = eng.policy.kv_host_mib, .nvme_dir = eng.policy.kv_dir,
+-            });
++            const sl = eng.ranks[0].slots[si];
++            const sl_mib: usize = if (sl.slot_hot_tokens >= sl.slot_max_seq) 1 else if (si < 2) eng.policy.kv_host_mib else if (si < 4) @min(eng.policy.kv_host_mib, 640) else @min(eng.policy.kv_host_mib, 160);
++            st.* = try kv_nvme.TieredKvStore.init(eng.a, .{ .mode = eng.policy.kv_mode, .num_layers = n_mqa_all, .max_seq = sl.slot_max_seq, .head_dim = hd, .hot_blocks_per_layer = eng.policy.kv_hot_blocks, .host_mib = sl_mib, .nvme_dir = eng.policy.kv_dir });
+         }
+         eng.host_topk_buf = try eng.a.alloc(i32, topk);
+         eng.host_gather_k = try eng.a.alloc(u8, topk * hd);
+diff --git a/zig/src/families/mistral5/hip_sched.zig b/zig/src/families/mistral5/hip_sched.zig
+index 08bc31dc..01ea78e7 100644
+--- a/zig/src/families/mistral5/hip_sched.zig
++++ b/zig/src/families/mistral5/hip_sched.zig
+@@ -67,15 +67,51 @@ pub const SharedState = struct {
+         self.a.free(self.slot_busy);
+     }
+ 
+-    pub fn acquireSlot(self: *SharedState) usize {
++    pub fn pickBestSlot(busy: []const bool, hot: []const u32, max_seq: []const u32, want_hot: u32, min_max: u32) ?usize {
++        const mtp_lim = @min(busy.len, hip_batch_mtp.max_mtp_batch);
++        // 1) Best-fit hot VRAM among MTP-capable slots (prefer smallest hot >= want_hot, highest index tie-break).
++        inline for (.{ .{ 0, mtp_lim }, .{ mtp_lim, busy.len } }) |rng| {
++            var best: ?usize = null;
++            var best_hot: u32 = std.math.maxInt(u32);
++            for (rng[0]..rng[1]) |i| {
++                if (busy[i] or max_seq[i] < min_max or hot[i] < want_hot) continue;
++                if (best == null or hot[i] < best_hot or (hot[i] == best_hot and i > best.?)) {
++                    best = i;
++                    best_hot = hot[i];
++                }
++            }
++            if (best != null) return best;
++        }
++        // 2) Fallback for >hot prompts (tiered KV): largest hot VRAM satisfying slot_max_seq >= min_max.
++        inline for (.{ .{ 0, mtp_lim }, .{ mtp_lim, busy.len } }) |rng| {
++            var best: ?usize = null;
++            var best_hot: u32 = 0;
++            for (rng[0]..rng[1]) |i| {
++                if (busy[i] or max_seq[i] < min_max) continue;
++                if (best == null or hot[i] > best_hot) {
++                    best = i;
++                    best_hot = hot[i];
++                }
++            }
++            if (best != null) return best;
++        }
++        return null;
++    }
++
++    pub fn acquireSlot(self: *SharedState, want_hot: u32, min_max: u32) usize {
+         self.slot_mu.lockUncancelable(self.io);
+         defer self.slot_mu.unlock(self.io);
++        const n = self.slot_busy.len;
++        var hot: [engine_mod.max_decode_batch]u32 = undefined;
++        var mseq: [engine_mod.max_decode_batch]u32 = undefined;
++        for (0..n) |i| {
++            hot[i] = self.eng.ranks[0].slots[i].slot_hot_tokens;
++            mseq[i] = self.eng.ranks[0].slots[i].slot_max_seq;
++        }
+         while (true) {
+-            for (self.slot_busy, 0..) |*b, i| {
+-                if (!b.*) {
+-                    b.* = true;
+-                    return i;
+-                }
++            if (pickBestSlot(self.slot_busy, hot[0..n], mseq[0..n], want_hot, min_max)) |i| {
++                self.slot_busy[i] = true;
++                return i;
+             }
+             self.slot_cond.waitUncancelable(self.io, &self.slot_mu);
+         }
+@@ -85,7 +121,7 @@ pub const SharedState = struct {
+         self.slot_mu.lockUncancelable(self.io);
+         self.slot_busy[slot] = false;
+         self.slot_mu.unlock(self.io);
+-        self.slot_cond.signal(self.io);
++        self.slot_cond.broadcast(self.io);
+     }
+ 
+     pub fn beginPrefill(self: *SharedState) bool {
+@@ -225,3 +261,32 @@ pub const SharedState = struct {
+         for (batch, 0..) |t, i| { t.out_emitted[0] = out_toks[i]; t.out_count = 1; t.mtp_invalidated = true; }
+     }
+ };
++
++test "hip_sched: pickBestSlot preserves long-context hot slots and enforces slot_max_seq" {
++    var busy: [16]bool = @splat(false);
++    const hot = [_]u32{ 131072, 131072, 65536, 65536, 16384, 16384, 16384, 16384, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192 };
++    const mseq = [_]u32{ 512000, 262144, 131072, 131072, 32768, 32768, 32768, 32768, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192 };
++
++    // Short probe takes slot 7 (smallest hot >= 2000 among MTP slots 0..7), leaving slots 0..3 untouched.
++    const s_probe = SharedState.pickBestSlot(&busy, &hot, &mseq, 2000, 100).?;
++    try std.testing.expectEqual(@as(usize, 7), s_probe);
++    busy[s_probe] = true;
++
++    // 40K OpenCode turn takes slot 3 (64K hot, MTP-capable).
++    const s_oc1 = SharedState.pickBestSlot(&busy, &hot, &mseq, 44000, 40002).?;
++    try std.testing.expectEqual(@as(usize, 3), s_oc1);
++    busy[s_oc1] = true;
++
++    // 70K OpenCode turn takes slot 1 (128K hot, 256K max), leaving slot 0 (512K max) free.
++    const s_oc2 = SharedState.pickBestSlot(&busy, &hot, &mseq, 74000, 70002).?;
++    try std.testing.expectEqual(@as(usize, 1), s_oc2);
++    busy[s_oc2] = true;
++
++    // 300K tiered prompt must land on slot 0 (only free slot with max_seq >= 300002).
++    const s_huge = SharedState.pickBestSlot(&busy, &hot, &mseq, 304000, 300002).?;
++    try std.testing.expectEqual(@as(usize, 0), s_huge);
++    busy[s_huge] = true;
++
++    // Second 300K prompt waits (returns null) instead of corrupting a smaller slot.
++    try std.testing.expect(SharedState.pickBestSlot(&busy, &hot, &mseq, 304000, 300002) == null);
++}
+diff --git a/zig/src/families/mistral5/hip_server.zig b/zig/src/families/mistral5/hip_server.zig
+index 09d406ff..0628d284 100644
+--- a/zig/src/families/mistral5/hip_server.zig
++++ b/zig/src/families/mistral5/hip_server.zig
+@@ -146,9 +146,6 @@ fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPr
+     const eng = shared.eng;
+     const tk = shared.tk;
+ 
+-    const slot = shared.acquireSlot();
+-    defer shared.releaseSlot(slot);
+-
+     const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
+         return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid json\"}");
+     };
+@@ -275,10 +272,16 @@ fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPr
+     }
+     defer a.free(in_ids);
+ 
+-    if (in_ids.len + 1 >= eng.max_seq) {
++    if (in_ids.len + 2 >= eng.max_seq) {
+         return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"prompt exceeds max_seq\"}");
+     }
+ 
++    const min_max: u32 = @intCast(in_ids.len + 2);
++    const want_hot: u32 = @intCast(@min(in_ids.len + @min(@as(usize, max_tokens), 4096) + 8, eng.max_seq));
++    const slot = shared.acquireSlot(want_hot, min_max);
++    defer shared.releaseSlot(slot);
++    const slot_cap: u32 = eng.ranks[0].slots[slot].slot_max_seq;
++
+     const row_bytes: usize = @as(usize, eng.cfg.dim) * 2;
+     const prefill_mtp = shared.beginPrefill() and eng.mtp_enabled and slot < hip_batch_mtp.max_mtp_batch;
+     var in_prefill = true;
+@@ -288,6 +291,7 @@ fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPr
+     var chunk_vis_buf: std.ArrayList(u8) = .empty;
+     defer chunk_vis_buf.deinit(a);
+     while (pos < in_ids.len) {
++        if (http.isPeerClosed(fd)) return error.WriteFailed;
+         const rem: usize = in_ids.len - pos;
+         const n: usize = @min(rem, engine_mod.prefill_chunk_max);
+         const is_first = (pos == 0);
+@@ -336,15 +340,15 @@ fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPr
+     in_prefill = false;
+     shared.endPrefillEnterDecode();
+     defer shared.leaveDecode();
+-    while (step < max_tokens and pos < eng.max_seq) {
++    while (step < max_tokens and pos + 1 < slot_cap) {
+         const tok = next_tok;
+         if (tok == chat_mod.Special.eos) { finish_reason = "stop"; break; }
+         try emitter.feedToken(fd, tk, tok, null);
+         comp_tokens += 1;
+         step += 1;
+-        if (step >= max_tokens or pos >= eng.max_seq) break;
++        if (step >= max_tokens or pos + 1 >= slot_cap) break;
+ 
+-        const can_mtp = mtp_valid and pos + mdepth + 1 < eng.max_seq;
++        const can_mtp = mtp_valid and pos + mdepth + 1 < slot_cap;
+         var ticket: DecodeTicket = .{
+             .slot = slot, .tok = tok, .pos = pos, .mtp_pos = mtp_pos, .mtp_depth = mdepth, .use_mtp = can_mtp,
+             .temperature = temperature, .top_k = top_k, .top_p = top_p, .min_p = min_p, .rng = rng,
+diff --git a/zig/src/families/mistral5/http_util.zig b/zig/src/families/mistral5/http_util.zig
+index 6d5f25df..e55768ae 100644
+--- a/zig/src/families/mistral5/http_util.zig
++++ b/zig/src/families/mistral5/http_util.zig
+@@ -92,6 +92,17 @@ pub fn parseCli(a: Allocator, minimal_args: std.process.Args, env: *const std.pr
+     return cli;
+ }
+ 
++pub fn isPeerClosed(fd: c_int) bool {
++    var b: [1]u8 = undefined;
++    const n = c.recv(fd, &b, 1, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT);
++    if (n == 0) return true;
++    if (n < 0) {
++        const e = std.posix.errno(n);
++        return e != .AGAIN and e != .INTR;
++    }
++    return false;
++}
++
+ pub fn writeAll(fd: c_int, data: []const u8) !void {
+     var sent: usize = 0;
+     while (sent < data.len) {
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index 9abdab09..b0681460 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -25,6 +25,7 @@ pub const hip_graph = @import("hip_graph.zig");
+ pub const hip_engine = @import("hip_engine.zig");
+ pub const http_util = @import("http_util.zig");
+ pub const tool_chat = @import("tool_chat.zig");
++pub const hip_sched = @import("hip_sched.zig");
+ 
+ pub const model_type = "mistral5";
+ pub const formats: []const []const u8 = &.{ "exl3-tiered", "mxfp4" };
+@@ -46,4 +47,5 @@ test {
+     _ = hip_prefill;
+     _ = http_util;
+     _ = tool_chat;
++    _ = hip_sched;
+ }
+-- 
+2.56.0
+

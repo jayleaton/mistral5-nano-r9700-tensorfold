@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 1866bdc575ab6d2c1877a395d8f1f8d7ba3597b4 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 11:01:43 +0700
-Subject: [PATCH 03/10] Integrate mistral5 EXL3 expert/prefill and GDP-3 WY
+Subject: [PATCH 03/13] Integrate mistral5 EXL3 expert/prefill and GDP-3 WY
  CUDA kernels
 
 ---
@@ -3840,3 +3840,6 @@ index 00000000..fe2eecb8
 +    std::printf("OVERALL: ALL CHECKS PASSED\n");
 +    return 0;
 +}
+-- 
+2.56.0
+

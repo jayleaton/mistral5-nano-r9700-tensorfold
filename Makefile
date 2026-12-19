@@ -2,10 +2,10 @@
 KIT_DIR ?= ../tensorfold-recipe-kit
 RUFF ?= $(shell command -v ruff >/dev/null 2>&1 && echo ruff || echo uvx ruff@0.17.6)
 PYTEST ?= $(shell command -v pytest >/dev/null 2>&1 && echo pytest || echo uvx pytest)
-SHELL_SCRIPTS := fetch.sh setup.sh run.sh scripts/check-public.sh scripts/serve-r9700x2.sh bench/run_betterbench.sh
+SHELL_SCRIPTS := fetch.sh setup.sh run.sh scripts/check-public.sh scripts/serve-r9700x2.sh bench/run_betterbench.sh bench/run_coding_acceptance.sh
 PYTHONPATH_KIT := $(KIT_DIR)/kit:$(KIT_DIR)/testkit/src
 
-.PHONY: fetch setup start stop status logs check check-full lint shell hygiene test kit-check
+.PHONY: fetch setup start stop status logs bench-acceptance check check-full lint shell hygiene test kit-check
 
 fetch:
 	./fetch.sh
@@ -24,6 +24,9 @@ status:
 
 logs:
 	./run.sh logs -f
+
+bench-acceptance:
+	PYTHONPATH=$(PYTHONPATH_KIT) ./bench/run_coding_acceptance.sh
 
 check: hygiene lint shell test
 

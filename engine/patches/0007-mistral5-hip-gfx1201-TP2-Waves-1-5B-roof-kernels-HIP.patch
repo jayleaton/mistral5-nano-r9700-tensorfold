@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 5295a2eadf025983c3ec6da959663e4c21f4e74b Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 11:35:45 +0700
-Subject: [PATCH 07/10] mistral5(hip): gfx1201 TP2 Waves 1-5B roof kernels, HIP
+Subject: [PATCH 07/13] mistral5(hip): gfx1201 TP2 Waves 1-5B roof kernels, HIP
  graphs, MTP3 shortlist, and 16-slot batching
 
 ---
@@ -9400,3 +9400,6 @@ index ec5e828d..62d6c7c3 100644
 +    _ = hip_sampling;
      _ = hip_prefill;
  }
+-- 
+2.56.0
+

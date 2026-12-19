@@ -1,0 +1,32 @@
+From 50cf5847817a035397f9c8f31f8704cdc35c3c08 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:02:18 +0700
+Subject: [PATCH 13/13] mistral5/hip: guard busy slots when reading prefix
+ cache metadata in acquireSlot
+
+---
+ zig/src/families/mistral5/hip_sched.zig | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/mistral5/hip_sched.zig b/zig/src/families/mistral5/hip_sched.zig
+index c78373d3..74912856 100644
+--- a/zig/src/families/mistral5/hip_sched.zig
++++ b/zig/src/families/mistral5/hip_sched.zig
+@@ -186,8 +186,12 @@ pub const SharedState = struct {
+                 }
+             }
+             for (0..n) |i| {
+-                const sp = &self.prefix.slots[i];
+-                has_pref[i] = sp.end_tokens.len > 0 or sp.prefill_tokens.len > 0;
++                if (self.slot_busy[i]) {
++                    has_pref[i] = false;
++                } else {
++                    const sp = &self.prefix.slots[i];
++                    has_pref[i] = sp.end_tokens.len > 0 or sp.prefill_tokens.len > 0;
++                }
+             }
+             if (pickBestSlot(self.slot_busy, hot[0..n], mseq[0..n], has_pref[0..n], want_hot, min_max)) |i| {
+                 self.slot_busy[i] = true;
+-- 
+2.56.0
+
