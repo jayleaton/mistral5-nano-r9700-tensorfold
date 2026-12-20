@@ -1,10 +1,10 @@
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on 2x AMD Radeon AI PRO R9700 (gfx1201, 63.72 GiB TP2).
-# Engine pin: 50cf5847 (13-patch series on upstream afc940ec, tree 9a5649d0, 33 gfx1201 .hsaco kernels,
-# uniform 512K multi-slot NVMe KV + fair scheduler + prefix reuse + /metrics + Tekken v15 OpenAI tool calling).
-# Canonical BetterBench 0.6.1 parity receipts (results/BETTERBENCH_302b4ca0.md) measured on 302b4ca0 with
-# kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 (3.25bpw, 39.88 GiB, KLD 0.007221),
-# 512K context + 3-tier NVMe KV offload, Pixtral CPU vision sidecar (0.00 GiB GPU VRAM),
-# graphed MTP3 + 49,152-row draft shortlist, and direct VRAM P2P AllReduce.
+# Engine pin: 03e39d5c (14-patch series on upstream afc940ec, tree d0777b37, 71 gfx1201 .hsaco kernels,
+# Waves 15-47 roofline kernels + 2-stream DAG overlap + auto-continue + uniform 512K multi-slot NVMe KV +
+# fair scheduler + prefix reuse + /metrics + Tekken v15 OpenAI tool calling).
+# Verified receipts: results/bb_03e39d5c.json and results/coding-acceptance.json (stock 300 W / 0 mV,
+# 512K context + 3-tier NVMe KV offload, Pixtral CPU vision sidecar at 0.00 GiB GPU VRAM,
+# MTP3 + 4-bit draft head, placement=vram, mtp_batch_depth=2, dag_overlap=on, auto_continue=on).
 
 [recipe]
 name = "mistral5-nano-r9700-x2"
@@ -23,7 +23,7 @@ schema = 2
 [engine.hip]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-tree = "9a5649d0464a9ce024360cd9fc32c74ec8735375"
+tree = "d0777b37286c85769a738ca8eba4cfb852c03e3c"
 series = ["patches"]
 
 [engine.hip.build]
@@ -69,6 +69,44 @@ outputs = [
     "zig-out/kernels/mistral5_wave14_p2p_draft.hsaco",
     "zig-out/kernels/mistral5_wave14_prefill.hsaco",
     "zig-out/kernels/mistral5_wave14_prefill_mqa.hsaco",
+    "zig-out/kernels/mistral5_wave15_exl3_wmma.hsaco",
+    "zig-out/kernels/mistral5_wave15_exl3_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave15_i8_fp8_wmma.hsaco",
+    "zig-out/kernels/mistral5_wave15_mxfp4_moe.hsaco",
+    "zig-out/kernels/mistral5_wave15_mtp_q2_p2p.hsaco",
+    "zig-out/kernels/mistral5_wave16_mtp_q2_moe.hsaco",
+    "zig-out/kernels/mistral5_wave16_mtp_early_exit.hsaco",
+    "zig-out/kernels/mistral5_wave16_lm_head_wmma.hsaco",
+    "zig-out/kernels/mistral5_wave16_fused_quant.hsaco",
+    "zig-out/kernels/mistral5_wave16_p2p_ar.hsaco",
+    "zig-out/kernels/mistral5_wave16_i8_decode.hsaco",
+    "zig-out/kernels/mistral5_wave16_mxfp4_decode.hsaco",
+    "zig-out/kernels/mistral5_wave17_gdp_fused.hsaco",
+    "zig-out/kernels/mistral5_wave17_dsa_mqa.hsaco",
+    "zig-out/kernels/mistral5_wave17_batch_pipeline.hsaco",
+    "zig-out/kernels/mistral5_wave18_exl3_fp8_dense.hsaco",
+    "zig-out/kernels/mistral5_wave18_exl3_fp8_moe.hsaco",
+    "zig-out/kernels/mistral5_wave18_ttft_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave19_splitkv_dsa_mqa.hsaco",
+    "zig-out/kernels/mistral5_wave18_p2p_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave19_batched_fusion.hsaco",
+    "zig-out/kernels/mistral5_wave19_batched_mqa.hsaco",
+    "zig-out/kernels/mistral5_wave20_router_bf16_q4.hsaco",
+    "zig-out/kernels/mistral5_wave22_gdp_prefill_wmma.hsaco",
+    "zig-out/kernels/mistral5_wave24_i8_m32.hsaco",
+    "zig-out/kernels/mistral5_wave25_p2p_fused.hsaco",
+    "zig-out/kernels/mistral5_wave29_gdp_bf16_fused.hsaco",
+    "zig-out/kernels/mistral5_wave31_prefill_roof.hsaco",
+    "zig-out/kernels/mistral5_wave32_i8_wmma_m32.hsaco",
+    "zig-out/kernels/mistral5_wave33_gdp_wy_prefill.hsaco",
+    "zig-out/kernels/mistral5_wave33_gdp_batch_fused.hsaco",
+    "zig-out/kernels/mistral5_wave34_i8_m4_m8_roof.hsaco",
+    "zig-out/kernels/mistral5_wave35_glue_fusion.hsaco",
+    "zig-out/kernels/mistral5_wave35_mtp_top2_fused.hsaco",
+    "zig-out/kernels/mistral5_wave35_mqa_splitkv_fused.hsaco",
+    "zig-out/kernels/mistral5_wave41_shared_up_fused.hsaco",
+    "zig-out/kernels/mistral5_wave41_p2p_mqa_fused.hsaco",
+    "zig-out/kernels/mistral5_wave45_mxfp4_w2.hsaco",
 ]
 
 # Structured outputs & required tool calls (proven on Qwen4 1x R9700 release).
@@ -193,17 +231,17 @@ probe_min = 5
 
 [profile.default]
 topology = { tensor = 2 }
-# Exact verified 302b4ca0 production launch flags: 512K context + 3-tier NVMe KV (2048 hot blocks = 131K hot VRAM),
-# 16 concurrent slots, graphed MTP3 + 49,152-row draft shortlist, direct P2P VRAM AllReduce, and Pixtral CPU vision sidecar.
+# Exact verified 03e39d5c production launch flags: 512K context + 3-tier NVMe KV, 16 concurrent slots,
+# MTP3 + 4-bit draft head, placement=vram, mtp_batch_depth=2, dag_overlap=on, auto_continue=on, and Pixtral CPU vision sidecar.
 context = 512000
 parallel = 16
-flags = { no-update-check = true, vision = true, vision-endpoint = "127.0.0.1:18950", prompt-cache-disk = "prompt-cache", prompt-cache-gib = "15", mtp-depth = 3, mtp-shortlist = 49152 }
-settings = { TF_POLICY = "exl3_int8=on,kv=nvme,kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on" }
+flags = { no-update-check = true, vision = true, vision-endpoint = "127.0.0.1:18950", prompt-cache-disk = "prompt-cache", prompt-cache-gib = "15", mtp-depth = 3, mtp-head-bits = 4 }
+settings = { TF_POLICY = "kv=nvme,placement=vram,mtp_batch_depth=2,dag_overlap=on,auto_continue=on" }
 
 [[switch]]
 name = "TF_POLICY"
 kind = "product"
-reason = "Verified 302b4ca0 gfx1201 TP2 policy: EXL3-INT8 WMMA prefill/decode, 3-tier 512K NVMe KV (1536 MiB host LRU + 2048 hot VRAM blocks), static HIP graphs, and direct P2P VRAM AllReduce"
+reason = "Verified 03e39d5c gfx1201 TP2 policy: 3-tier 512K NVMe KV, all-VRAM placement, decoupled batched MTP depth 2, 2-stream DAG overlap, and single-graph auto-continue"
 doc = "README.md#configuration-highlights"
 hardware = ["r9700x2"]
-receipt = "results/BETTERBENCH_302b4ca0.md"
+receipt = "results/bb_03e39d5c.json"

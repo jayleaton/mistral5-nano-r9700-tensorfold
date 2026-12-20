@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Single-command lifecycle CLI for Mistral 5 Nano 95B-A7B (EXL3-INT8) on 2x AMD Radeon AI PRO R9700 (gfx1201).
-# Matches the exact verified 302b4ca0 production launch flags (512K 3-tier NVMe KV, 16 slots, graphed MTP3 +
-# 49,152-row draft shortlist, direct VRAM P2P AllReduce, and Pixtral CPU vision sidecar at 0.00 GiB GPU VRAM).
+# Single-command lifecycle CLI for Mistral 5 Nano 95B-A7B on 2x AMD Radeon AI PRO R9700 (gfx1201).
+# Matches the exact verified 03e39d5c production launch flags (512K 3-tier NVMe KV, 16 slots, MTP3 +
+# 4-bit MTP head, placement=vram, mtp_batch_depth=2, 2-stream dag_overlap=on, auto_continue=on,
+# direct VRAM P2P AllReduce, and Pixtral CPU vision sidecar at 0.00 GiB GPU VRAM).
 #
 # Usage:
 #   ./run.sh start [options]   Preflight, fetch weights & build engine if needed, start server
@@ -24,7 +25,7 @@
 #   CONTEXT=512000                          Max context length (default: 512000)
 #   PARALLEL=16                             Max concurrent slots (default: 16)
 #   MTP_DEPTH=3                             MTP speculation depth (default: 3; 0 disables)
-#   MTP_SHORTLIST=49152                     Lossless draft-head shortlist rows (default: 49152)
+#   MTP_HEAD_BITS=4                         MTP draft-head bitwidth (2, 4, or 8; default: 4)
 #   KV_DIR=./prompt-cache                   NVMe directory for 512K 3-tier KV spill files
 #   VISION_HOST=127.0.0.1                   Pixtral sidecar host (default: 127.0.0.1)
 #   VISION_PORT=18950                       Pixtral sidecar port (default: 18950)
@@ -51,7 +52,7 @@ DEVICES="${DEVICES:-0,1}"
 CONTEXT="${CONTEXT:-512000}"
 PARALLEL="${PARALLEL:-16}"
 MTP_DEPTH="${MTP_DEPTH:-3}"
-MTP_SHORTLIST="${MTP_SHORTLIST:-49152}"
+MTP_HEAD_BITS="${MTP_HEAD_BITS:-4}"
 KV_DIR="${KV_DIR:-$here/prompt-cache}"
 VISION_HOST="${VISION_HOST:-127.0.0.1}"
 VISION_PORT="${VISION_PORT:-18950}"
@@ -218,14 +219,14 @@ cmd_start() {
   fi
   [ -d "$MODEL_DIR" ] || die "MODEL_DIR does not exist: $MODEL_DIR"
 
-  # 2. Ensure engine binary + 33 .hsaco kernels are built
+  # 2. Ensure engine binary + 71 .hsaco kernels are built
   if [ -z "$SERVER_BIN" ]; then
     SERVER_BIN="$ENGINE_DIR/zig-out/bin/mistral5-hip-server"
   fi
   if [ -z "$KERNELS_DIR" ]; then
     KERNELS_DIR="$ENGINE_DIR/zig-out/kernels"
   fi
-  if [ ! -x "$SERVER_BIN" ] || [ ! -f "$KERNELS_DIR/mistral5_wave14_prefill_mqa.hsaco" ]; then
+  if [ ! -x "$SERVER_BIN" ] || [ ! -f "$KERNELS_DIR/mistral5_wave45_mxfp4_w2.hsaco" ]; then
     say "engine not built yet at $ENGINE_DIR — running ./setup.sh..."
     "$here/setup.sh" "$ENGINE_DIR"
   fi
@@ -249,7 +250,7 @@ cmd_start() {
   if [ -n "$POLICY" ]; then
     policy_str="$POLICY"
   else
-    policy_str="exl3_int8=on,kv=nvme,kv_dir=${KV_DIR},kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on"
+    policy_str="kv=nvme,kv_dir=${KV_DIR},placement=vram,mtp_batch_depth=2,dag_overlap=on,auto_continue=on"
   fi
 
   local server_cmd=(
@@ -271,7 +272,7 @@ cmd_start() {
   if [ "$NO_MTP" = "1" ] || [ "$MTP_DEPTH" = "0" ]; then
     server_cmd+=(--no-mtp)
   else
-    server_cmd+=(--mtp-depth "$MTP_DEPTH" --mtp-shortlist "$MTP_SHORTLIST")
+    server_cmd+=(--mtp-depth "$MTP_DEPTH" --mtp-head-bits "$MTP_HEAD_BITS")
   fi
 
   if [ "$use_vision" = "1" ]; then
