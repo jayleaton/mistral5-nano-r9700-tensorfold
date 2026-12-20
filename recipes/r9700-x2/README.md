@@ -4,6 +4,8 @@ Kit-v2 (`schema = 2`) recipe for serving `mistralai/NemoChonk-Nano-95B-A7B-Previ
 
 ## Results
 
+> **For coding work, use the default `EXL3-INT8` (`3.25bpw`) checkpoint:** At `~20–22 GiB`/card, it leaves `~8.8–10.5 GiB` free VRAM per card — enough to keep **3+ concurrent 400K–450K streams purely in GPU VRAM** (`~2.19 GiB` per 400K stream) before spilling to Host RAM → NVMe. The `03e39d5c` peak-throughput receipts below were measured on `IQ8R-MXFP4` (`~55 GiB`, `~2.3 GiB`/card free VRAM); EXL3-INT8 kernel tuning is the next step.
+
 Verified BetterBench 0.6.1 receipts on engine `03e39d5c` (14-patch series on `afc940ec`, tree `d0777b37`, stock `300 W / 0 mV`, `--vision` ON; full receipts in [../../results/bb_03e39d5c.json](../../results/bb_03e39d5c.json) and [../../results/coding-acceptance.json](../../results/coding-acceptance.json)):
 
 | Cell (`T=0.7`, cold nonce, `--vision` ON) | Measured (`03e39d5c`) | Silicon Roof (`2× R9700`) | % of roof |
