@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Production launcher for Mistral 5 Nano 95B-A7B on 2x AMD Radeon AI PRO R9700 (TensorFold HIP 302b4ca0).
-# Matches the exact flags verified in results/BETTERBENCH_302b4ca0.md (all features ON: 512K NVMe KV,
-# 16 concurrent slots, graphed MTP3 + 49,152-row draft shortlist, direct P2P VRAM AllReduce, Pixtral vision).
+# Production launcher for Mistral 5 Nano 95B-A7B on 2x AMD Radeon AI PRO R9700 (TensorFold HIP 03e39d5c).
+# Matches the exact flags verified in results/bb_03e39d5c.json (all features ON: 512K NVMe KV,
+# 16 concurrent slots, MTP3 + 4-bit MTP head, placement=vram, mtp_batch_depth=2, dag_overlap=on,
+# auto_continue=on, direct P2P VRAM AllReduce, and Pixtral CPU vision sidecar).
 #
 # Parameterized purely via environment variables (no hardcoded private paths or hosts):
 #   SERVER_BIN       Path to mistral5-hip-server binary (required)
@@ -20,8 +21,8 @@
 #   CONTEXT          Max context length (default: 512000)
 #   PARALLEL         Max concurrent slots (default: 16)
 #   MTP_DEPTH        Native MTP speculation depth (default: 3)
-#   MTP_SHORTLIST    Lossless draft-head shortlist rows (default: 49152)
-#   POLICY           Exact 302b4ca0 HIP policy string
+#   MTP_HEAD_BITS    MTP draft-head bitwidth (2, 4, or 8; default: 4)
+#   POLICY           Exact 03e39d5c HIP policy string
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,8 +43,8 @@ DEVICES="${DEVICES:-0,1}"
 CONTEXT="${CONTEXT:-512000}"
 PARALLEL="${PARALLEL:-16}"
 MTP_DEPTH="${MTP_DEPTH:-3}"
-MTP_SHORTLIST="${MTP_SHORTLIST:-49152}"
-POLICY="${POLICY:-exl3_int8=on,kv=nvme,kv_dir=${KV_DIR},kv_host_mib=1536,kv_hot_blocks=2048,graphs=on,shm_ar=on}"
+MTP_HEAD_BITS="${MTP_HEAD_BITS:-4}"
+POLICY="${POLICY:-kv=nvme,kv_dir=${KV_DIR},placement=vram,mtp_batch_depth=2,dag_overlap=on,auto_continue=on}"
 
 if [[ -z "$SERVER_BIN" || ! -x "$SERVER_BIN" ]]; then
     echo "serve-r9700x2: set SERVER_BIN to executable mistral5-hip-server" >&2
@@ -106,7 +107,7 @@ server_cmd=(
     --vision
     --vision-endpoint "${VISION_HOST}:${VISION_PORT}"
     --mtp-depth "$MTP_DEPTH"
-    --mtp-shortlist "$MTP_SHORTLIST"
+    --mtp-head-bits "$MTP_HEAD_BITS"
     --prompt-cache-disk "$KV_DIR"
     --prompt-cache-gib 15
     --policy "$POLICY"

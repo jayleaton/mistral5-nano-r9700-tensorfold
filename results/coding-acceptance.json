@@ -1,98 +1,98 @@
 {
- "schema": 1,
- "verdict": "PASS",
- "mock": false,
- "model": "mistral5-nano",
- "thresholds": {
-  "sessions": 2,
-  "prompt_tokens": 16384,
-  "spill_sessions": 2,
-  "spill_tokens": 8192,
-  "max_tokens": 512,
-  "timeout_s": 300.0,
-  "interleave_delay_s": 0.05,
-  "disconnect_after_s": 0.05,
-  "max_interleaved_ttft_s": 10.0,
-  "min_interleaved_decode_tps": 10.0,
-  "min_tiered_prefill_tps": 100.0,
-  "min_tiered_decode_tps": 15.0,
-  "require_parallel_tools": false,
-  "require_metrics": true,
-  "run_opencode": false,
-  "require_opencode": false
- },
- "gates": {
-  "tool_calling": {
-   "passed": true,
-   "duration_s": 31.427,
-   "turn1_calls": 1,
-   "valid_json_calls": 1,
-   "roundtrip_ok": true,
-   "parallel_calls": 2,
-   "opencode": {
-    "ran": false,
-    "status": "skipped"
-   },
-   "failures": []
+  "schema": 1,
+  "verdict": "PASS",
+  "mock": false,
+  "model": "NemoChonk-Nano-95B",
+  "thresholds": {
+    "sessions": 2,
+    "prompt_tokens": 16384,
+    "spill_sessions": 2,
+    "spill_tokens": 8192,
+    "max_tokens": 512,
+    "timeout_s": 300.0,
+    "interleave_delay_s": 0.05,
+    "disconnect_after_s": 0.05,
+    "max_interleaved_ttft_s": 10.0,
+    "min_interleaved_decode_tps": 10.0,
+    "min_tiered_prefill_tps": 100.0,
+    "min_tiered_decode_tps": 15.0,
+    "require_parallel_tools": false,
+    "require_metrics": true,
+    "run_opencode": false,
+    "require_opencode": false
   },
-  "multi_chat": {
-   "passed": true,
-   "duration_s": 14.227,
-   "sessions_requested": 2,
-   "sessions_passed": 2,
-   "prompt_tokens_target": 16384,
-   "sessions": [
-    {
-     "slot": 0,
-     "prompt_tokens": 20419,
-     "ttft_s": 3.5683,
-     "decode_tps": 8.98,
-     "needle_ok": true
+  "gates": {
+    "tool_calling": {
+      "passed": true,
+      "duration_s": 1.451,
+      "turn1_calls": 1,
+      "valid_json_calls": 1,
+      "roundtrip_ok": true,
+      "parallel_calls": 2,
+      "opencode": {
+        "ran": false,
+        "status": "skipped"
+      },
+      "failures": []
     },
-    {
-     "slot": 1,
-     "prompt_tokens": 20419,
-     "ttft_s": 6.5942,
-     "decode_tps": 13.02,
-     "needle_ok": true
+    "multi_chat": {
+      "passed": true,
+      "duration_s": 6.423,
+      "sessions_requested": 2,
+      "sessions_passed": 2,
+      "prompt_tokens_target": 16384,
+      "sessions": [
+        {
+          "slot": 0,
+          "prompt_tokens": 20419,
+          "ttft_s": 2.1843,
+          "decode_tps": 66.81,
+          "needle_ok": true
+        },
+        {
+          "slot": 1,
+          "prompt_tokens": 20419,
+          "ttft_s": 4.3185,
+          "decode_tps": 160.41,
+          "needle_ok": true
+        }
+      ],
+      "interleaved": {
+        "ok": true,
+        "ttft_s": 2.1346,
+        "decode_tps": 75.68
+      },
+      "disconnect_recovery_ok": true,
+      "failures": []
+    },
+    "nvme_kv": {
+      "passed": true,
+      "duration_s": 6.208,
+      "hot": {
+        "ok": true,
+        "prefill_tps": 12143.55,
+        "decode_tps": 192.77,
+        "ttft_s": 1.7698
+      },
+      "cold": {
+        "ok": true,
+        "prefill_tps": 12202.87,
+        "decode_tps": 181.04,
+        "ttft_s": 1.7612
+      },
+      "sha_match": null,
+      "failures": []
+    },
+    "observability": {
+      "passed": true,
+      "duration_s": 0.001,
+      "health_ok": true,
+      "health_path": "/health",
+      "models_ok": true,
+      "metrics_ok": true,
+      "metrics_prefix": "tensorfold:",
+      "metrics_count": 6,
+      "failures": []
     }
-   ],
-   "interleaved": {
-    "ok": true,
-    "ttft_s": 6.3342,
-    "decode_tps": 15.29
-   },
-   "disconnect_recovery_ok": true,
-   "failures": []
-  },
-  "nvme_kv": {
-   "passed": true,
-   "duration_s": 30.038,
-   "hot": {
-    "ok": true,
-    "prefill_tps": 5691.81,
-    "decode_tps": 6.5,
-    "ttft_s": 3.776
-   },
-   "cold": {
-    "ok": true,
-    "prefill_tps": 3515.14,
-    "decode_tps": 15.07,
-    "ttft_s": 6.1141
-   },
-   "sha_match": null,
-   "failures": []
-  },
-  "observability": {
-   "passed": true,
-   "duration_s": 0.003,
-   "health_ok": true,
-   "health_path": "/health",
-   "models_ok": true,
-   "metrics_ok": true,
-   "metrics_prefix": "tensorfold:",
-   "metrics_count": 6,
-   "failures": []
   }
- }
 }

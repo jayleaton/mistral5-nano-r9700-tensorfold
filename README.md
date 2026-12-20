@@ -11,15 +11,17 @@ Support my work here: https://buymeacoffee.com/jayleaton
 Reproducible, self-contained recipe for serving
 [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 (Mistral 5 Nano Preview, 95.2B text+MTP / 100.16B total including Pixtral vision, 5.95B active GEMM parameters) on
-**2× AMD Radeon AI PRO R9700** (`gfx1201`, RDNA4, `31.86 GiB` each = `63.72 GiB` VRAM TP2, `300 W` stock cap/card,
+**2× AMD Radeon AI PRO R9700** (`gfx1201`, RDNA4, `31.86 GiB` each = `63.72 GiB` VRAM TP2, `300 W / 0 mV` stock cap/card,
 PCIe Gen5 x8/x8 P2P `25.17 GB/s` agg) with [TensorFold](https://github.com/ashhart/TensorFold):
 
-- **All-VRAM EXL3-INT8 quant (`39.88 GiB` verified / `<= 44.5 GiB` custom):** Pins [`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8`](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) (`3.25bpw`, `39.88 GiB`, oracle Mean KLD `0.007221`, Top-1 `95.31%`, `28.60 GiB / 31.86 GiB` steady VRAM per rank) while remaining compatible with custom `mistral5-exl3-v1` packs (`config/pack.sha256`). Zero host-RAM expert tiering.
-- **Direct VRAM P2P AllReduce + RDNA4 WMMA HIP Engine (`50cf5847`, Wave 14A–14C + Tekken v15 Tool Calling + Uniform 512K Multi-Slot):** Clean 13-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = 9a5649d0464a9ce024360cd9fc32c74ec8735375`, `33` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, static HIP graphs for single-stream MTP3 and batched decode/MTP, uniform 512K multi-slot NVMe KV + fair scheduler + prefix reuse + `/metrics`, `pr_check.py` 0 errors, zero AGPL code).
-- **Tekken v15 OpenAI tool calling (verified live with OpenCode `v2.5.1`):** Full OpenAI `tools` schema serialization (`[AVAILABLE_TOOLS]`), streaming/non-streaming `tool_calls` SSE deltas (`[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]`), and multi-turn `tool` result formatting — verified live on 2× R9700 with OpenCode `v2.5.1` (`13/13` structured tool calls including parallel calls, streaming `[THINK]` reasoning, and multi-turn file read/edit/unittest loops with `0` errors).
-- **512K (`512,000`-token) 3-tier NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), `kv_hot_blocks=2048` (`131,072` hot VRAM tokens) -> `1,536 MiB` Host LRU -> `O_DIRECT` NVMe SSD (`128 GiB` pool) + `15 GiB` host radix prompt cache.
+- **All-VRAM EXL3-INT8 (recommended for coding work) / MXFP4+Int8W32 (`placement=vram`):** Pins [`kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8`](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) (`3.25bpw`, `39.88 GiB`, oracle Mean KLD `0.007221`, Top-1 `95.31%`) as the default for `./fetch.sh` and `./run.sh`, while also supporting custom `mistral5-exl3-v1` packs (`config/pack.sha256`) and native `IQ8R-MXFP4` checkpoints. Zero host-RAM expert tiering.
+
+> **Quant choice for coding workloads (important):** For multi-session coding work and long-context agents, **use the default `EXL3-INT8` (`3.25bpw`, `~40–44 GiB`) checkpoint**. At `~20–22 GiB`/card for weights, it leaves **`~8.8–10.5 GiB` free VRAM per card**, fitting **3+ concurrent 400K–450K streams purely in GPU VRAM** (`~2.19 GiB` per 400K stream across the 9 Sparse MQA layers) with `1.5–2.3+ GiB` headroom before spilling to Host RAM → NVMe. By contrast, `IQ8R-MXFP4` (`~55 GiB` = `~28.5 GiB`/card, used for the `03e39d5c` peak-throughput receipts below) leaves only `~2.3 GiB`/card for hot VRAM KV (`64K` on Slot 0, `288K` across 16 slots) and spills to Host RAM → NVMe much sooner. Next up: bringing these Wave 15–47 speed gains directly to the EXL3-INT8 `3.25bpw` kernels.
+- **Waves 15–47 Roofline RDNA4 WMMA HIP Engine (`03e39d5c`):** Clean 14-patch series in [`engine/patches/`](engine/patches/README.md) on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) `afc940ec` (`tree = d0777b37286c85769a738ca8eba4cfb852c03e3c`, `71` compiled `gfx1201` `.hsaco` objects, `comm=P2P-VRAM`, 2-stream `dag_overlap=on`, single-graph `auto_continue=on`, decoupled `mtp_batch_depth=2` + `--mtp-head-bits 4`, uniform 512K multi-slot NVMe KV + fair scheduler + prefix reuse + `/metrics`, zero AGPL code).
+- **Tekken v15 OpenAI tool calling (verified live):** Full OpenAI `tools` schema serialization (`[AVAILABLE_TOOLS]`), streaming/non-streaming `tool_calls` SSE deltas (`[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]`), and multi-turn `tool` result formatting — verified live on 2× R9700 in both Coding-Acceptance Gate A (`tool_calling` single + parallel `2` calls + round-trip PASS) and OpenCode `v2.5.1` (`13/13` structured tool calls, `0` errors).
+- **512K (`512,000`-token) 3-tier NVMe KV offload ON by default:** FP8 DSA KV + FP8 Lightning Indexer (`5,280 B/tok` = `2.52 GiB` per full 512K stream), hot VRAM -> Host LRU -> `O_DIRECT` NVMe SSD (`128 GiB` pool) + `15 GiB` host radix prompt cache (`2K..250K` 21/21 OK in BetterBench `0.6.1`).
 - **Pixtral 30-layer image/vision ON by default:** Served via CPU-default on-demand [`scripts/vision/pixtral_sidecar.py`](scripts/vision/pixtral_sidecar.py) (`--device cpu`, `dim = 3072`, **`0.00 GiB` steady-state GPU VRAM**; attach `vision.safetensors` from the base checkpoint or pass `VISION_MODEL_DIR`).
-- **Canonical BetterBench 0.6.1 parity:** Full publishable [`bench/bb-config.json`](bench/bb-config.json) (`20` passes/category, `3` warmup, `T=0.7`, cold nonce, `48` concurrency requests across `[1, 2, 4, 8, 16]`, `8` prefill runs / `2` warmup).
+- **Verified BetterBench 0.6.1 & Coding-Acceptance Gates (`03e39d5c`):** Full receipts committed in [`results/bb_03e39d5c.json`](results/bb_03e39d5c.json) and [`results/coding-acceptance.json`](results/coding-acceptance.json) (archived earlier `302b4ca0` parity receipts remain in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md)).
 
 ## Quick Start (One Command on Ubuntu + ROCm 2× R9700)
 
@@ -29,7 +31,7 @@ cd mistral5-nano-r9700-tensorfold
 ./run.sh start
 ```
 
-`./run.sh start` automatically checks ROCm/2× `gfx1201`, fetches and SHA-256-verifies the pinned Kusuriya `3.25bpw` checkpoint (`~40 GiB` into `$HOME/models`), clones/patches/builds TensorFold HIP + all `33` `.hsaco` kernels (`$HOME/src/tensorfold-mistral5`, requires Zig `0.17.0` and `hipcc`), starts the OpenAI-compatible server on `http://127.0.0.1:8080/v1`, and waits until `/v1/models` is healthy.
+`./run.sh start` automatically checks ROCm/2× `gfx1201`, fetches and SHA-256-verifies the pinned Kusuriya `3.25bpw` checkpoint (`~40 GiB` into `$HOME/models`), clones/patches/builds TensorFold HIP + all `71` `.hsaco` kernels (`$HOME/src/tensorfold-mistral5`, requires Zig `0.17.0` and `hipcc`), starts the OpenAI-compatible server on `http://127.0.0.1:8080/v1` with the verified `03e39d5c` flags (`--tp 2 --context 512000 --parallel 16 --mtp-depth 3 --mtp-head-bits 4 --policy kv=nvme,placement=vram,mtp_batch_depth=2,dag_overlap=on,auto_continue=on`), and waits until `/v1/models` is healthy.
 
 ```bash
 # Manage the running server
@@ -42,11 +44,11 @@ VISION_MODEL_DIR="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" ./run.sh start
 
 # Or run the individual steps manually
 ./fetch.sh "$HOME/models"                  # download & SHA-256 verify 39.88 GiB EXL3-INT8 pack
-./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 13 patches, build binary + 33 .hsaco
+./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 14 patches, build binary + 71 .hsaco
 ./run.sh start --foreground                # or run ./scripts/serve-r9700x2.sh directly
 ```
 
-Run canonical BetterBench `0.6.1` and the coding-workflow acceptance gates (`Gates A–D`: OpenAI tool calling, multi-chat long-context fairness, hot vs forced-cold NVMe KV parity/latency, and `/metrics` observability) against the running server:
+Run BetterBench `0.6.1` and the coding-workflow acceptance gates (`Gates A–D`: OpenAI tool calling, multi-chat long-context fairness, hot vs forced-cold NVMe KV parity/latency, and `/metrics` observability) against the running server:
 
 ```bash
 ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./bb-out \
@@ -60,50 +62,53 @@ ENDPOINT=http://127.0.0.1:8080/v1 MODEL_NAME=mistral5-nano OUT_DIR=./results \
 
 ## Results
 
-Full verbatim BetterBench `0.6.1` report and JSON/HTML artifacts are committed in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md).
+Verified `03e39d5c` benchmark and coding-acceptance receipts are committed in [`results/bb_03e39d5c.json`](results/bb_03e39d5c.json) and [`results/coding-acceptance.json`](results/coding-acceptance.json) (archived earlier `302b4ca0` parity report remains in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md)).
 
-### Verified Canonical BetterBench 0.6.1 Parity (`302b4ca0`, All Features ON)
+### Verified Release Results (`03e39d5c`, Stock `300 W / 0 mV`, `--vision` ON)
 
-Measured on **2× AMD Radeon AI PRO R9700** (`gfx1201`, `300 W` stock, PCIe Gen5 x8/x8, `comm=P2P-VRAM`, `28.60 GiB / 31.86 GiB` VRAM per rank, `0.00 GiB` Vision VRAM) with `kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8` (`3.25bpw`), `--context 512000`, `kv=nvme`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`. `% of roof` is measured throughput against the verified 2× R9700 silicon ceiling ([`hardware/receipts/roofline-r9700x1.json`](hardware/receipts/roofline-r9700x1.json) scaled 2×; see [`docs/GAP.md`](docs/GAP.md)).
+Measured on **2× AMD Radeon AI PRO R9700** (`gfx1201`, stock `300 W / 0 mV`, PCIe Gen5 x8/x8, `comm=P2P-VRAM`, `0.00 GiB` Vision VRAM) with `--tp 2 --context 512000 --parallel 16 --mtp-depth 3 --mtp-head-bits 4 --policy kv=nvme,placement=vram,mtp_batch_depth=2,dag_overlap=on,auto_continue=on` and `--vision` ON. `% of roof` is measured throughput against the verified 2× R9700 silicon ceiling ([`hardware/receipts/roofline-r9700x1.json`](hardware/receipts/roofline-r9700x1.json) scaled 2×; see [`docs/GAP.md`](docs/GAP.md)).
 
-| Benchmark (`bench/bb-config.json`, `T=0.7`, cold nonce) | TensorFold HIP TP2 (`302b4ca0`) | Silicon Roof (`2× R9700`) | % of roof | Receipt |
+| Benchmark (`T=0.7`, cold nonce, `--vision` ON) | TensorFold HIP TP2 (`03e39d5c`) | Silicon Roof (`2× R9700`) | % of roof | Receipt |
 |---|---:|---:|---:|---|
-| **Plain Decode (`--no-mtp`, greedy code)** | **`102.7 tok/s`** | `289.8 tok/s` | `35.4%` | [BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md) |
-| **BB 0.6.1 Decode Combined (8 cats × 20 passes = 160 runs)** | **`152.3 tok/s`** (TTFT `75.0 ms`, ITL 1%-low `58.9`) | `413.3–507.2 tok/s` | `30.0–36.8%` | [bb_302b4ca0_decode.json](results/bb_302b4ca0_decode.json) |
-| — `code` / `chat` (20 passes each) | **`155.1`** / **`139.6 tok/s`** | `507.2` / `413.3 tok/s` | `30.6%` / `33.8%` | [bb_302b4ca0_decode.json](results/bb_302b4ca0_decode.json) |
-| — `json` / `file_edit` / `math` / `summarization` | **`174.9`** / **`172.7`** / **`169.5`** / **`164.9 tok/s`** | `507.2 tok/s` | `32.5–34.5%` | [bb_302b4ca0_decode.json](results/bb_302b4ca0_decode.json) |
-| — `reasoning` / `prose` (20 passes each) | **`135.9`** / **`124.0 tok/s`** | `413.3 tok/s` | `32.9%` / `30.0%` | [bb_302b4ca0_decode.json](results/bb_302b4ca0_decode.json) |
-| **BB 0.6.1 Prefill `2K` / `8K` / `16K` (8 runs each)** | **`5,930.8`** / **`6,227.4`** / **`6,147.2 tok/s`** | `52,013 tok/s` (`8K`) | `12.0%` (`8K`) | [bb_302b4ca0_prefill.json](results/bb_302b4ca0_prefill.json) |
-| **BB 0.6.1 Prefill `32K` / `64K` / `128K` (8 runs each)** | **`6,098.6`** / **`6,031.8`** (p99 `6,100.1`) / **`5,951.0 tok/s`** | `51,657` / `50,281 tok/s` | `11.8%` (`32K`/`128K`) | [bb_302b4ca0_prefill.json](results/bb_302b4ca0_prefill.json) |
-| **BB 0.6.1 Concurrency `x1 / x2 / x4 / x8 / x16` (`240/240` OK)** | **`146.0 / 215.5 / 274.3 / 368.7 / 406.4 tok/s`** | `1,445 tok/s` (`x16` plain) | `28.1%` (`x16`) | [bb_302b4ca0_conc.json](results/bb_302b4ca0_conc.json) |
+| **TTFT p50 (raw / BetterBench 0.6.1)** | **`33.5–33.8 ms`** raw / **`61 ms`** BB | — | — | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| **BB 0.6.1 `B=1` Combined Decode (`5×8` cat = 40/40 OK)** | **`234.5 tok/s`** (1%-low ITL `90.1 t/s` = `11.1 ms`) | `413.3–507.2 tok/s` | `46.2–56.7%` | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| — `code` / `chat` (5 passes each) | **`240.3`** / **`215.3 tok/s`** | `507.2` / `413.3 tok/s` | `47.4%` / `52.1%` | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| — `summarization` / `file_edit` / `math` / `json` | **`259.0`** / **`257.9`** / **`252.4`** / **`252.2 tok/s`** | `507.2 tok/s` | `49.7–51.1%` | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| — `reasoning` / `prose` (5 passes each) | **`223.0`** / **`188.6 tok/s`** | `413.3 tok/s` | `54.0%` / `45.6%` | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| **BB 0.6.1 Prefill `2K` / `8K` / `16K` / `32K`** | **`9,150.6`** / **`11,338.6`** / **`11,963.0`** / **`11,984.1 tok/s`** | `52,013` (`8K`) / `51,657` (`32K`) | `21.8%` / `23.2%` | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| **BB 0.6.1 Prefill `64K` (`47,497` tok; hot `12,053.0`)** | **`11,852.0 tok/s`** BB (`12,053.0` hot) | `51,100 tok/s` | `23.2%` (`23.6%` hot) | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| **BB 0.6.1 Prefill `128K` / `250K` (NVMe KV, `21/21` OK)** | **`3,127.2`** / **`1,500.7 tok/s`** | `50,281` / `48,700 tok/s` | `6.2%` / `3.1%` | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| **BB 0.6.1 Concurrency `x1 / x2 / x4 / x8 / x16` (`16/16` OK)** | **`231.0 / 335.9 / 415.7 / 584.3 / 654.5 tok/s`** | `1,445 tok/s` (`x16` plain) | `45.3%` (`x16`) | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
+| — `x8` / `x16` per-request & TTFT | **`88.4`/req** (`136.4 / 137.6 ms`) · **`66.3`/req** (`269.3 / 270.1 ms`) | — | — | [bb_03e39d5c.json](results/bb_03e39d5c.json) |
 
-### End-to-End Feature Verification (`302b4ca0`)
+### End-to-End Feature Verification (`03e39d5c`)
 
-- **Greedy Math (`17 * 23`):** `exact391=True` (`pt=17, ct=32, wall=0.266s`).
-- **Live Pixtral Vision (`--vision-endpoint 127.0.0.1:18950`, CPU sidecar, `0.00 GiB` GPU VRAM):** `64×64` solid red PNG -> `red=True` (`pt=27, ct=31, wall=0.234s`).
-- **16K Needle (Hot VRAM):** `pt=17445, ttft=2.754s (6,334.4 tok/s), needle=True` (`COBALT-7741-PHOENIX`).
-- **3-Tier 512K NVMe KV Spill + Reload + Exact Needle Recall:** Forced `>9K` tokens through Host LRU -> `O_DIRECT` NVMe disk (`87 MiB` written to `tf_ml5_kv_*_0.bin`), reloaded and recalled exact needle (`needle=True`).
-- **OpenCode `v2.5.1` Agentic Tool Calling (`02a0325e` / Tekken v15 tool fix):** `13/13` structured OpenAI tool calls completed (`read`, `glob`, `write`, `edit`, `shell` — including parallel tool calls, streaming `[THINK]` reasoning, and multi-turn edits up to `15.8K` input tokens, `14/14` generated `unittest` cases passing, `0` malformed tool calls or HTTP errors).
-- **Live Coding-Workflow Acceptance Gates A–D (`50cf5847`, [`results/coding-acceptance.json`](results/coding-acceptance.json)):** `verdict=PASS` (`mock=false`) across all 4 gates: Gate A (`tool_calling`: single + parallel `2` calls + `role=tool` round-trip OK), Gate B (`multi_chat`: `2/2` concurrent `20.4K`-token slots recalled needles, interleaved decode `15.29 tok/s`, disconnect recovery OK), Gate C (`nvme_kv`: hot `5,692 tok/s` prefill & forced-cold tiered `3,515 tok/s` prefill / `15.07 tok/s` decode both recalled needle cleanly), Gate D (`observability`: `/health`, `/v1/models`, and `6` `tensorfold:` Prometheus series on `/metrics`).
+- **Live Pixtral Vision (`--vision` ON, CPU sidecar, `0.00 GiB` GPU VRAM):** `64×64` solid red PNG -> `'Red'`.
+- **Full `2K..250K` Prefill Sweep (`21/21` OK):** All 7 depths from `2K` through `250K` (`185.6K` prompt tokens) completed cleanly with `kv=nvme` (`11,852.0 tok/s` at `64K`, `3,127.2 tok/s` at `128K`, `1,500.7 tok/s` at `250K`).
+- **Live Coding-Workflow Acceptance Gates A–D (`03e39d5c`, [`results/coding-acceptance.json`](results/coding-acceptance.json)):** **4/4 PASS** (`verdict=PASS`, `mock=false`, total **`14.1 s`**):
+  - **Gate A (`tool_calling`, `1.45 s`):** Single + parallel (`2`) OpenAI tool calls + `role=tool` round-trip PASS.
+  - **Gate B (`multi_chat`, `6.42 s`):** `2/2` concurrent `20.4K`-token slots recalled exact needles (`66.81` & `160.41 tok/s`), interleaved decode **`75.68 tok/s`** (`ttft=2.13 s`), disconnect recovery OK.
+  - **Gate C (`nvme_kv`, `6.21 s`):** Hot **`12,143.6 tok/s`** prefill / **`192.8 tok/s`** decode and forced-cold tiered **`12,202.9 tok/s`** prefill / **`181.0 tok/s`** decode both recalled needles cleanly.
+  - **Gate D (`observability`, `0.001 s`):** `/health`, `/v1/models`, and `6` `tensorfold:` Prometheus series on `/metrics` PASS.
 
 ### Signed Kit Receipts
 
 Signed `recipe bench` / `recipe gate` / `recipe soak` receipts (`recipe results results/ --write README.md`) populate the block below when captured through the `recipe` CLI:
 
 <!-- recipe:results:start -->
-_No signed `recipe` CLI receipts yet — see verified canonical BetterBench 0.6.1 receipts in [`results/BETTERBENCH_302b4ca0.md`](results/BETTERBENCH_302b4ca0.md) above._
+_No signed `recipe` CLI receipts yet — see verified `03e39d5c` BetterBench 0.6.1 and coding-acceptance receipts in [`results/bb_03e39d5c.json`](results/bb_03e39d5c.json) and [`results/coding-acceptance.json`](results/coding-acceptance.json) above._
 <!-- recipe:results:end -->
 
 ## Repository Layout
 
-- [run.sh](run.sh), [fetch.sh](fetch.sh), [setup.sh](setup.sh) — One-command lifecycle CLI (`start`/`stop`/`status`/`logs`/`check`), SHA-256 checkpoint fetcher, and TensorFold HIP `gfx1201` patch+build script.
-- [scripts/serve-r9700x2.sh](scripts/serve-r9700x2.sh) — Foreground 2× R9700 launcher wiring all verified `302b4ca0` flags and `ROCR_VISIBLE_DEVICES=0,1`.
-- [engine/patches/](engine/patches/README.md) — Clean 13-patch `git format-patch` series (`afc940ec..50cf5847`, `git am` replay-verified to exact tree `9a5649d0464a9ce024360cd9fc32c74ec8735375`).
+- [run.sh](run.sh), [fetch.sh](fetch.sh), [setup.sh](setup.sh) — One-command lifecycle CLI (`start`/`stop`/`status`/`logs`/`check`), SHA-256 checkpoint fetcher, and TensorFold HIP `gfx1201` patch+build script (`14` patches, `71` `.hsaco` objects).
+- [scripts/serve-r9700x2.sh](scripts/serve-r9700x2.sh) — Foreground 2× R9700 launcher wiring all verified `03e39d5c` flags and `ROCR_VISIBLE_DEVICES=0,1`.
+- [engine/patches/](engine/patches/README.md) — Clean 14-patch `git format-patch` series (`afc940ec..03e39d5c`, `git am` replay-verified to exact tree `d0777b37286c85769a738ca8eba4cfb852c03e3c`).
 - [hardware/r9700x2.toml](hardware/r9700x2.toml) — 2× AMD Radeon AI PRO R9700 (`gfx1201`, 300 W/card, `ROCR_VISIBLE_DEVICES=0,1`, TP2 P2P, NVMe pool) referencing verified [hardware/receipts/roofline-r9700x1.json](hardware/receipts/roofline-r9700x1.json).
-- [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 13-patch series (`50cf5847`, tree `9a5649d0`), `tp = 2`, `context = 512000`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-shortlist 49152`, and `TF_POLICY`.
+- [recipes/r9700-x2/recipe.toml](recipes/r9700-x2/recipe.toml) — Schema-2 recipe pinning upstream `afc940ec` + 14-patch series (`03e39d5c`, tree `d0777b37`), `tp = 2`, `context = 512000`, `parallel = 16`, `vision = true`, `--vision-endpoint 127.0.0.1:18950`, `--mtp-depth 3`, `--mtp-head-bits 4`, and `TF_POLICY`.
 - [scripts/vision/pixtral_sidecar.py](scripts/vision/pixtral_sidecar.py) — Apache-2.0 CPU-default on-demand Pixtral 30-layer vision encoder sidecar (`dim = 3072`, `0.00 GiB` steady-state GPU VRAM).
 - [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py), [bench/run_coding_acceptance.sh](bench/run_coding_acceptance.sh) — Two-phase BetterBench `0.6.1` runner (`--decode --prefill` + `--concurrency` + JSON merge) and Gates A–D coding acceptance runner at `512,000` context.
-- [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md), [results/coding-acceptance.json](results/coding-acceptance.json) — Verbatim BetterBench `0.6.1` parity report (`bb_302b4ca0_{decode,prefill,conc}.{json,html}`) and live passing Gates A–D acceptance receipt (`50cf5847`).
+- [results/bb_03e39d5c.json](results/bb_03e39d5c.json), [results/coding-acceptance.json](results/coding-acceptance.json), [results/BETTERBENCH_302b4ca0.md](results/BETTERBENCH_302b4ca0.md) — Verified `03e39d5c` BetterBench `0.6.1` and Gates A–D coding-acceptance receipts, plus archived `302b4ca0` baseline receipts.
 - [docs/FIELD.md](docs/FIELD.md), [docs/GAP.md](docs/GAP.md), [docs/METHOD.md](docs/METHOD.md), [docs/VISION.md](docs/VISION.md), [docs/LICENSING.md](docs/LICENSING.md), [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) — Field scan, measured-roof gap analysis, quantization methodology, vision protocol, licensing, and known issues.
 
 ## Links & Related Recipes

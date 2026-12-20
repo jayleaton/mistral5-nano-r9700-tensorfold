@@ -166,6 +166,48 @@ class BetterBenchAndHygieneTest(unittest.TestCase):
         self.assertAlmostEqual(by_lvl[1], 145.95, places=1)
         self.assertAlmostEqual(by_lvl[16], 406.35, places=1)
 
+    def test_committed_03e39d5c_receipts_verify(self) -> None:
+        rdir = REPO_ROOT / "results"
+        bb_raw = tk_bb.load(rdir / "bb_03e39d5c.json")
+        bb = tk_bb.summarize(bb_raw)
+        self.assertEqual(bb["betterbench_version"], "0.6.1")
+        self.assertEqual(bb["single_stream"]["ok"], 40)
+        self.assertEqual(bb["single_stream"]["total"], 40)
+        weights = bb_raw["config"]["weights"]
+        cat_meds = {
+            k: statistics.median([r["decode_tps"] for r in runs if r.get("ok")])
+            for k, runs in bb_raw["single_stream"].items()
+        }
+        weighted = sum(weights[k] * cat_meds[k] for k in weights)
+        self.assertAlmostEqual(weighted, 234.49, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["code"], 240.34, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["chat"], 215.33, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["json"], 252.21, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["math"], 252.38, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["file_edit"], 257.86, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["prose"], 188.57, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["reasoning"], 222.96, places=1)
+        self.assertAlmostEqual(bb["single_stream"]["by_category"]["summarization"], 258.97, places=1)
+
+        by_depth = {row["target_depth"]: row["pp_tps_med"] for row in bb["prefill"]}
+        self.assertEqual(len(by_depth), 7)
+        self.assertAlmostEqual(by_depth[64000], 11852.0, places=0)
+        self.assertAlmostEqual(by_depth[128000], 3127.2, places=1)
+        self.assertAlmostEqual(by_depth[250000], 1500.7, places=1)
+
+        self.assertEqual(sum(row["ok"] for row in bb["concurrency"]), 80)
+        by_lvl = {row["level"]: row["aggregate_tps"] for row in bb["concurrency"]}
+        self.assertAlmostEqual(by_lvl[1], 231.0, places=0)
+        self.assertAlmostEqual(by_lvl[8], 584.3, places=0)
+        self.assertAlmostEqual(by_lvl[16], 654.5, places=0)
+
+        ca = tk_ca.load(rdir / "coding-acceptance.json")
+        self.assertEqual(ca["verdict"], "PASS")
+        self.assertFalse(ca["mock"])
+        for gate_name in ("tool_calling", "multi_chat", "nvme_kv", "observability"):
+            self.assertTrue(ca["gates"][gate_name]["passed"], gate_name)
+        self.assertAlmostEqual(ca["gates"]["multi_chat"]["interleaved"]["decode_tps"], 75.68, places=2)
+
     def test_run_coding_acceptance_script_passes_in_mock_mode(self) -> None:
         script = REPO_ROOT / "bench" / "run_coding_acceptance.sh"
         self.assertTrue(script.is_file())
