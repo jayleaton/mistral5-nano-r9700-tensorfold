@@ -1,5 +1,5 @@
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on 2x AMD Radeon AI PRO R9700 (gfx1201, 63.72 GiB TP2).
-# Engine pin: 03e39d5c (14-patch series + 0015 fix on upstream afc940ec, tree 4480d0db, 71 gfx1201 .hsaco kernels,
+# Engine pin: 03e39d5c (14-patch series + 0015-0016 fixes on upstream afc940ec, tree d6eace6d, 71 gfx1201 .hsaco kernels,
 # Waves 15-47 roofline kernels + 2-stream DAG overlap + auto-continue + uniform 512K multi-slot NVMe KV +
 # fair scheduler + prefix reuse + /metrics + Tekken v15 OpenAI tool calling).
 # Verified receipts: results/bb_03e39d5c.json and results/coding-acceptance.json (stock 300 W / 0 mV,
@@ -23,7 +23,7 @@ schema = 2
 [engine.hip]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-tree = "4480d0db4308f0b41a7c0f0b514287b7f5f79e8f"
+tree = "d6eace6dc98c5f44145c7a0c77e81bec2b37c17d"
 series = ["patches"]
 
 [engine.hip.build]
