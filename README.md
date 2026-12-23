@@ -44,7 +44,7 @@ VISION_MODEL_DIR="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" ./run.sh start
 
 # Or run the individual steps manually
 ./fetch.sh "$HOME/models"                  # download & SHA-256 verify 39.88 GiB EXL3-INT8 pack
-./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 14 patches, build binary + 71 .hsaco
+./setup.sh "$HOME/src/tensorfold-mistral5" # clone TensorFold, apply 15 patches, build binary + 71 .hsaco
 ./run.sh start --foreground                # or run ./scripts/serve-r9700x2.sh directly
 ```
 

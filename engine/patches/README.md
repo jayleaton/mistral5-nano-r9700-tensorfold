@@ -1,6 +1,6 @@
 # TensorFold HIP (`gfx1201`) Patch Series
 
-This directory holds the finalized 14-patch `git format-patch` series applied cleanly on top of the
+This directory holds the 15-patch `git format-patch` series applied cleanly on top of the
 pinned upstream `ashhart/TensorFold` `main` commit (`[engine.hip] rev` in `recipes/r9700-x2/recipe.toml`).
 
 - **Base upstream pin (`rev`):** `afc940ec789cfa6236a10f82cd3294696c1c44dd`
@@ -12,6 +12,8 @@ pinned upstream `ashhart/TensorFold` `main` commit (`[engine.hip] rev` in `recip
 - **Waves 15–47 Roofline Kernels, 2-Stream DAG Overlap, Auto-Continue & Adaptive MTP (`0014`):** Full RDNA4 `gfx1201` roofline overhaul (71 `.hsaco` objects) adding FP8/INT8/MXFP4/EXL3 WMMA prefill/decode, single-graph Draft+Verify with `auto_continue=on`, 2-stream `dag_overlap=on`, decoupled `mtp_batch_depth=2` + 4-bit MTP head (`--mtp-head-bits 4`), exact P2P FP8 AllReduce, and `0`-copy staging — verified live on 2× R9700 (`300 W / 0 mV`, `--vision` ON) in [`results/bb_03e39d5c.json`](../../results/bb_03e39d5c.json) (`234.5 tok/s` B=1 combined, `11,852.0 tok/s` 64K prefill, `654.5 tok/s` @ x16) and [`results/coding-acceptance.json`](../../results/coding-acceptance.json) (`4/4` gates PASS in `14.1 s`).
 - **Pack compatibility:** Auto-detects Kusuriya `3.25bpw` (`EXL3-MUL24` + `Int8W32` + protected BF16), custom `mistral5-exl3-v1` (`EXL3-MUL1` + `Q8_row`/BF16), and native MXFP4 (`60,861` tensors).
 - **Verification:** `zig build test-mistral5-host compile-mistral5-hip -Doptimize=ReleaseFast` PASS, `0` `AGPL` references, clean `git am` replay verified to tree `d0777b37286c85769a738ca8eba4cfb852c03e3c`.
+
+- **Int8 WMMA scale race (`0015`):** Double-buffers the weight/input scales of `w28_i8_wmma_body` (wave 24/25/26 int8 kernels). The series then replays to tree `4480d0db4308f0b41a7c0f0b514287b7f5f79e8f`; the receipts above were measured on `0001`-`0014` (tree `d0777b37`).
 
 ## Patch Order
 
@@ -29,3 +31,4 @@ pinned upstream `ashhart/TensorFold` `main` commit (`[engine.hip] rev` in `recip
 12. `0012-mistral5-hip-uniform-512K-slots-fast-tiered-KV-idx-D.patch`
 13. `0013-mistral5-hip-guard-busy-slots-when-reading-prefix-ca.patch`
 14. `0014-mistral5-hip-Waves-15-47-gfx1201-roofline-kernels-DA.patch`
+15. `0015-mistral5-hip-double-buffer-the-scales-of-the-w28-int.patch`
