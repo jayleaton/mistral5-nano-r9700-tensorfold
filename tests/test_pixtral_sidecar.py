@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import socket
 import struct
@@ -13,6 +14,7 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "vision"))
@@ -60,6 +62,49 @@ class _SyntheticBackend:
         rows = lh * lw
         pattern = struct.pack("<H", 0x3F80) * self.cfg.text_hidden_size
         return (vh, vw, lh, lw), pattern * rows
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "needs torch")
+class PixtralReferenceTest(unittest.TestCase):
+    """Position handling against Mistral's reference (precompute_freqs_cis_2d, F.unfold) on a tiny random model."""
+
+    def test_2d_rope_and_patch_merge_order(self) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        cfg = sidecar.PixtralConfig(
+            num_hidden_layers=1, hidden_size=32, intermediate_size=48, num_attention_heads=2, text_hidden_size=16
+        )
+        rows, cols, m = 4, 6, cfg.spatial_merge_size
+        torch.manual_seed(0)
+        model = sidecar._build_torch_pixtral(cfg, "cpu").float()
+        for p in model.parameters():
+            torch.nn.init.normal_(p)
+        seen: dict[str, torch.Tensor] = {}
+        attn = model.vision_encoder.transformer.layers[0].attention
+        attn.wq.register_forward_hook(lambda _m, _i, out: seen.update(q_raw=out))
+        model.pre_mm_projector_norm.register_forward_hook(lambda _m, _i, out: seen.update(patches=out))
+        model.patch_merger.merging_layer.register_forward_pre_hook(lambda _m, args: seen.update(merged=args[0]))
+        real = F.scaled_dot_product_attention
+
+        def spy(q, k, v, **kw):
+            seen["q"] = q
+            return real(q, k, v, **kw)
+
+        with mock.patch.object(F, "scaled_dot_product_attention", spy), torch.inference_mode():
+            model(torch.randn(1, 3, rows * cfg.patch_size, cols * cfg.patch_size), rows, cols)
+
+        hd = cfg.head_dim
+        freqs = 1.0 / (cfg.rope_theta ** (torch.arange(0, hd, 2).float() / hd))
+        by_row = torch.outer(torch.arange(rows).float(), freqs[::2])[:, None, :].expand(rows, cols, -1)
+        by_col = torch.outer(torch.arange(cols).float(), freqs[1::2])[None, :, :].expand(rows, cols, -1)
+        angle = torch.cat([by_row, by_col], dim=-1).reshape(rows * cols, -1)
+        q = seen["q_raw"].view(1, rows * cols, cfg.num_attention_heads, hd).transpose(1, 2).contiguous()
+        want = torch.view_as_complex(q.view(*q.shape[:-1], -1, 2)) * torch.polar(torch.ones_like(angle), angle)
+        torch.testing.assert_close(seen["q"], torch.view_as_real(want).flatten(-2))
+
+        image = seen["patches"].view(rows, cols, cfg.hidden_size).permute(2, 0, 1)[None]
+        torch.testing.assert_close(seen["merged"], F.unfold(image, kernel_size=m, stride=m)[0].t())
 
 
 class PixtralSidecarTest(unittest.TestCase):

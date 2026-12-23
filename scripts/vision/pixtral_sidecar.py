@@ -449,13 +449,13 @@ def _build_torch_pixtral(cfg: PixtralConfig, device_str: str):
             return (x_f * inv).to(x.dtype) * self.weight
 
     def compute_2d_rope(n_vit_h: int, n_vit_w: int, head_dim: int, theta: float, device):
-        half = head_dim // 2
-        inv_freq = 1.0 / (theta ** (torch.arange(0, half, 2, device=device, dtype=torch.float32) / half))
+        # Mistral's precompute_freqs_cis_2d: freqs[j] = theta^(-2j / head_dim); rows take the even j, columns the odd j.
+        freqs_1d = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
         y_pos = torch.arange(n_vit_h, device=device, dtype=torch.float32)
         x_pos = torch.arange(n_vit_w, device=device, dtype=torch.float32)
         grid_y, grid_x = torch.meshgrid(y_pos, x_pos, indexing="ij")
-        freqs_h = torch.outer(grid_y.reshape(-1), inv_freq)
-        freqs_w = torch.outer(grid_x.reshape(-1), inv_freq)
+        freqs_h = torch.outer(grid_y.reshape(-1), freqs_1d[0::2])
+        freqs_w = torch.outer(grid_x.reshape(-1), freqs_1d[1::2])
         freqs = torch.cat([freqs_h, freqs_w], dim=-1)
         return torch.cos(freqs), torch.sin(freqs)
 
@@ -562,7 +562,8 @@ def _build_torch_pixtral(cfg: PixtralConfig, device_str: str):
             m = cfg.spatial_merge_size
             x = x.view(1, n_vit_h, n_vit_w, cfg.hidden_size)
             x = x.view(1, n_vit_h // m, m, n_vit_w // m, m, cfg.hidden_size)
-            x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, cfg.merger_in_dim)
+            # channel-major like F.unfold in Mistral's PatchMerger: [d0p0 d0p1 d0p2 d0p3 d1p0 ...]
+            x = x.permute(0, 1, 3, 5, 2, 4).contiguous().view(-1, cfg.merger_in_dim)
             x = self.patch_merger.merging_layer(x)
             approx = "tanh" if cfg.projector_gelu_tanh_approximate else "none"
             x = self.vision_language_adapter.w_out(F.gelu(self.vision_language_adapter.w_in(x), approximate=approx))
