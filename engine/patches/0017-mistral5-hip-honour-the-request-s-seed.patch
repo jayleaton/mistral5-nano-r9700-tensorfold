@@ -1,0 +1,87 @@
+From ac0732ef51b6fa6dfb6d006d88c57b98949d4c95 Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:57:24 +0200
+Subject: [PATCH] mistral5(hip): honour the request's seed
+
+A request with an integer seed draws from its own generator, so the same
+request with the same seed gives the same text. Without a seed the
+connection's generator is used as before.
+---
+ zig/src/families/mistral5/hip_server.zig |  8 ++++++-
+ zig/src/families/mistral5/http_util.zig  | 30 ++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/hip_server.zig b/zig/src/families/mistral5/hip_server.zig
+index 97a4b13f45..5d5d6489f6 100644
+--- a/zig/src/families/mistral5/hip_server.zig
++++ b/zig/src/families/mistral5/hip_server.zig
+@@ -171,7 +171,7 @@ fn handleConn(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req
+     return http.sendJson(a, fd, "404 Not Found", "{\"error\":\"not found\"}");
+ }
+ 
+-fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req_id: u64, body: []const u8, is_chat: bool, in_arrival: *bool) !void {
++fn handleCompletions(shared: *SharedState, fd: c_int, conn_rng: *std.Random.DefaultPrng, req_id: u64, body: []const u8, is_chat: bool, in_arrival: *bool) !void {
+     const a = shared.a;
+     const io = shared.io;
+     const eng = shared.eng;
+@@ -189,6 +189,12 @@ fn handleCompletions(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPr
+     const top_k = http.getJsonU32(o, "top_k", 0);
+     const top_p = http.getJsonF32(o, "top_p", 1.0);
+     const min_p = http.getJsonF32(o, "min_p", 0.005);
++    // A seeded request draws from its own generator; the connection's generator keeps its state for requests without a seed.
++    var seeded_rng: std.Random.DefaultPrng = undefined;
++    const rng = if (http.getJsonSeed(o)) |s| blk: {
++        seeded_rng = std.Random.DefaultPrng.init(s);
++        break :blk &seeded_rng;
++    } else conn_rng;
+     const stream = http.getJsonBool(o, "stream", false);
+ 
+     var vis_batch: ?vision_mod.VisionBatch = null;
+diff --git a/zig/src/families/mistral5/http_util.zig b/zig/src/families/mistral5/http_util.zig
+index 60b29b9fdf..f55519e5c0 100644
+--- a/zig/src/families/mistral5/http_util.zig
++++ b/zig/src/families/mistral5/http_util.zig
+@@ -215,6 +215,12 @@ pub fn getJsonU32(o: std.json.ObjectMap, key: []const u8, default: u32) u32 {
+     return if (v == .integer and v.integer > 0) @intCast(v.integer) else default;
+ }
+ 
++/// The request's `seed` (any integer, 0 and negative ones too); null when it is absent or not an integer.
++pub fn getJsonSeed(o: std.json.ObjectMap) ?u64 {
++    const v = o.get("seed") orelse return null;
++    return if (v == .integer) @bitCast(v.integer) else null;
++}
++
+ pub fn getJsonBool(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
+     const v = o.get(key) orelse return default;
+     return if (v == .bool) v.bool else default;
+@@ -321,3 +327,27 @@ test "http_util: buildDraftVocabIds prioritizes specials and pure-ASCII tokens i
+     try std.testing.expectEqual(@as(u32, 1), ids[1]);
+     try std.testing.expectEqual(@as(u32, 3), ids[2]); // skipped non-ASCII rank 0 (id 2), picked ASCII rank 1 (id 3)!
+ }
++
++test "http_util: a request seed is read as given, and equal seeds give equal draws" {
++    const a = std.testing.allocator;
++    const cases = [_]struct { []const u8, ?u64 }{
++        .{ "{}", null },                .{ "{\"seed\":null}", null },  .{ "{\"seed\":\"7\"}", null }, .{ "{\"seed\":1.5}", null },
++        .{ "{\"seed\":0}", 0 },         .{ "{\"seed\":10007}", 10007 }, .{ "{\"seed\":-1}", std.math.maxInt(u64) },
++        .{ "{\"seed\":9223372036854775807}", std.math.maxInt(i64) },
++    };
++    for (cases) |case| {
++        const p = try std.json.parseFromSlice(std.json.Value, a, case[0], .{});
++        defer p.deinit();
++        try std.testing.expectEqual(case[1], getJsonSeed(p.value.object));
++    }
++    var x = std.Random.DefaultPrng.init(10007);
++    var y = std.Random.DefaultPrng.init(10007);
++    var z = std.Random.DefaultPrng.init(10008);
++    var differs = false;
++    for (0..64) |_| {
++        const v = x.random().int(u64);
++        try std.testing.expectEqual(v, y.random().int(u64));
++        differs = differs or v != z.random().int(u64);
++    }
++    try std.testing.expect(differs);
++}
+-- 
+2.53.0
+
