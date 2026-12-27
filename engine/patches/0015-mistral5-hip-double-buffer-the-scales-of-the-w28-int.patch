@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:39:18 +0200
+Subject: [PATCH] mistral5(hip): double-buffer the scales of the w28 int8 WMMA
+ body
+
+w28_i8_wmma_body double-buffers weights and inputs but keeps one copy of the weight
+and input scales. At every fourth step a wave stores the next chunk's scales right
+after its own compute, before the barrier, while slower waves still read the current
+ones. Their sums then use the wrong scales, and the result changes from run to run.
+
+Keep two copies of the scales as well and switch at the chunk boundary. No extra
+barrier. Used by tf_ml5_w24_i8w32_gemm_m16_nt, _multi4_m16_nt, _multi4_m32_nt,
+tf_ml5_w25_lm_head_i8w32_m16_nt, _m32_nt and tf_ml5_w26_i8w32_relu2_q8_m16_nt.
+---
+ zig/kernels/hip/mistral5/wave24_i8_m32.hip | 36 ++++++++++++----------
+ 1 file changed, 19 insertions(+), 17 deletions(-)
+
+diff --git a/zig/kernels/hip/mistral5/wave24_i8_m32.hip b/zig/kernels/hip/mistral5/wave24_i8_m32.hip
+index fce96371c4..df9949e15c 100644
+--- a/zig/kernels/hip/mistral5/wave24_i8_m32.hip
++++ b/zig/kernels/hip/mistral5/wave24_i8_m32.hip
+@@ -103,8 +103,10 @@ union __align__(16) W28TileSmem {
+     struct {
+         int8_t w[2][BN * 128];
+         int8_t x[2][BM * 128];
+-        uint16_t ws[BN][16];
+-        float xsc[16][BM];
++        // Two copies, like w and x: the next chunk's scales are stored before the step barrier, while slower waves still
++        // read this chunk's. With one copy those waves summed with the wrong scales, differently on every run.
++        uint16_t ws[2][BN][16];
++        float xsc[2][16][BM];
+     } st;
+     float part[(BN / 16) * 256];
+     float q[BM][BN];
+@@ -173,15 +175,15 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+             xs_v = make_float4(a, b, c, d);
+         }
+     };
+-    auto st_scales = [&](uint2 ws_v, float4 xs_v) {
+-        *reinterpret_cast<uint2*>(&smem.st.ws[ws_r][ws_g]) = ws_v;
++    auto st_scales = [&](int sb, uint2 ws_v, float4 xs_v) {
++        *reinterpret_cast<uint2*>(&smem.st.ws[sb][ws_r][ws_g]) = ws_v;
+         if constexpr (BN == 64 && !IS_M16) {
+-            smem.st.xsc[xs_g][xs_r] = xs_v.x; smem.st.xsc[xs_g + 1][xs_r] = xs_v.y;
++            smem.st.xsc[sb][xs_g][xs_r] = xs_v.x; smem.st.xsc[sb][xs_g + 1][xs_r] = xs_v.y;
+         } else if constexpr (IS_M16) {
+-            if (xs_r < BM) { smem.st.xsc[xs_g][xs_r] = xs_v.x; smem.st.xsc[xs_g + 1][xs_r] = xs_v.y; }
++            if (xs_r < BM) { smem.st.xsc[sb][xs_g][xs_r] = xs_v.x; smem.st.xsc[sb][xs_g + 1][xs_r] = xs_v.y; }
+         } else {
+-            smem.st.xsc[xs_g][xs_r] = xs_v.x; smem.st.xsc[xs_g + 1][xs_r] = xs_v.y;
+-            smem.st.xsc[xs_g + 2][xs_r] = xs_v.z; smem.st.xsc[xs_g + 3][xs_r] = xs_v.w;
++            smem.st.xsc[sb][xs_g][xs_r] = xs_v.x; smem.st.xsc[sb][xs_g + 1][xs_r] = xs_v.y;
++            smem.st.xsc[sb][xs_g + 2][xs_r] = xs_v.z; smem.st.xsc[sb][xs_g + 3][xs_r] = xs_v.w;
+         }
+     };
+     auto ld_wx = [&](int step, uint4 (&wv)[2], uint4 (&xv)[(BN == 32 && !IS_M16) ? 2 : 1], bool full_k) {
+@@ -217,7 +219,7 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+             if constexpr (BN == 32 && !IS_M16) w24_st128_swz(smem.st.x[buf], lr + 16, lk, xv[1]);
+         }
+     };
+-    auto compute_step = [&](int buf, int sub_step) {
++    auto compute_step = [&](int buf, int sub_step, int sb) {
+         constexpr int NG_W = IS_M16 ? 2 : 4;
+         const int g_base = sub_step * 4 + (IS_M16 ? (wk * 2) : 0);
+         const int w_row_n = wn * 16 + mr;
+@@ -230,8 +232,8 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+                                   i32x2{static_cast<int>(bv.x), static_cast<int>(bv.y)}, w24_zi());
+             t = w24_wmma_i8(i32x2{static_cast<int>(av.z), static_cast<int>(av.w)},
+                             i32x2{static_cast<int>(bv.z), static_cast<int>(bv.w)}, t);
+-            const float wsc = __half2float(__builtin_bit_cast(__half, smem.st.ws[w_row_n][g_base + gi]));
+-            w24_acc_f4(acc, t, &smem.st.xsc[g_base + gi][wm * 16 + 8 * h], wsc);
++            const float wsc = __half2float(__builtin_bit_cast(__half, smem.st.ws[sb][w_row_n][g_base + gi]));
++            w24_acc_f4(acc, t, &smem.st.xsc[sb][g_base + gi][wm * 16 + 8 * h], wsc);
+             asm volatile("" : "+v"(acc[0]), "+v"(acc[1]), "+v"(acc[2]), "+v"(acc[3]),
+                               "+v"(acc[4]), "+v"(acc[5]), "+v"(acc[6]), "+v"(acc[7]));
+         }
+@@ -244,10 +246,10 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+         if (s_beg + 4 <= s_full) ld_scales_full(s_beg * 4, ws0, xs0);
+         else ld_scales_tail(s_beg * 4, ws0, xs0);
+         st_wx(0, wv0, xv0);
+-        st_scales(ws0, xs0);
++        st_scales(0, ws0, xs0);
+     }
+     w24_lds_barrier();
+-    int s = s_beg;
++    int s = s_beg, sb = 0; // sb: the copy that holds the current chunk's scales
+     // Hot branchless double-buffered loop: 1 barrier/step, coalesced scales reloaded once per 4 steps (scalar branch).
+ #pragma nounroll
+     for (; s < s_hot_end; ++s) {
+@@ -256,9 +258,9 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+         uint2 ws_n; float4 xs_n;
+         ld_wx(s + 1, wv_n, xv_n, true);
+         if (sub == 3) ld_scales_full((s + 1) * 4, ws_n, xs_n);
+-        compute_step(buf, sub);
++        compute_step(buf, sub, sb);
+         st_wx(buf ^ 1, wv_n, xv_n);
+-        if (sub == 3) st_scales(ws_n, xs_n);
++        if (sub == 3) { sb ^= 1; st_scales(sb, ws_n, xs_n); }
+         w24_lds_barrier();
+     }
+     // Tail steps (at most 4 remaining steps): clean chunk-aligned scale staging.
+@@ -274,10 +276,10 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+             if (s + 5 <= s_full) ld_scales_full((s + 1) * 4, ws_n, xs_n);
+             else ld_scales_tail((s + 1) * 4, ws_n, xs_n);
+         }
+-        compute_step(buf, sub);
++        compute_step(buf, sub, sb);
+         if (s + 1 < s_end) {
+             st_wx(buf ^ 1, wv_n, xv_n);
+-            if (next_chunk) { st_scales(ws_n, xs_n); chunk_base = s + 1; }
++            if (next_chunk) { sb ^= 1; st_scales(sb, ws_n, xs_n); chunk_base = s + 1; }
+             w24_lds_barrier();
+         }
+     }
+-- 
+2.53.0
+
