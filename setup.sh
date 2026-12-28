@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Clones upstream TensorFold at the pinned commit, applies the 19-patch gfx1201 TP2 series,
+# Clones upstream TensorFold at the pinned commit, applies the 20-patch gfx1201 TP2 series,
 # verifies the exact patched tree hash, and builds mistral5-hip-server + all 71 gfx1201 .hsaco kernels.
 #
 # Usage:
@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo="https://github.com/ashhart/TensorFold.git"
 rev="afc940ec789cfa6236a10f82cd3294696c1c44dd"
 base_tree="224e0d80a4247040e5ccb02e0f339bce33474fca"
-patched_tree="04ed403810114014f57a3c94e9681697e8d288f1"
+patched_tree="e50119e91fde0c26051271d5666322a5b0390af6"
 want_zig="0.17.0"
 arch="gfx1201"
 jobs="${JOBS:-12}"
