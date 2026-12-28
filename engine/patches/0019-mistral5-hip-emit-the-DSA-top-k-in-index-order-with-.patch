@@ -1,0 +1,640 @@
+From a923d7e3c862308d12466d4af1f4a2168384fa2e Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:11:52 +0200
+Subject: [PATCH] mistral5(hip): emit the DSA top-k in index order with
+ index-stable ties
+
+All eleven indexer top-k kernels placed positions with an atomic slot counter, so past
+topk (2,048) positions both the order of the list, hence the order of the attention
+sum, and the winners among equal scores changed from run to run. One shared helper
+(common.hpp, ordered_topk_emit) now counts per wave over contiguous groups and places
+every position by prefix count. Same idea as TensorFold's CUDA fix for this model
+(07e6613024, cfe9be9313).
+---
+ zig/kernels/hip/mistral5/common.hpp           | 88 +++++++++++++++++++
+ zig/kernels/hip/mistral5/mqa.hip              | 20 +----
+ zig/kernels/hip/mistral5/wave17_dsa_mqa.hip   | 23 +----
+ .../hip/mistral5/wave19_batched_mqa.hip       | 23 +----
+ .../hip/mistral5/wave19_splitkv_dsa_mqa.hip   | 45 +---------
+ zig/kernels/hip/mistral5/wave3.hip            | 20 +----
+ .../hip/mistral5/wave31_prefill_roof.hip      | 43 +--------
+ .../hip/mistral5/wave35_mqa_splitkv_fused.hip | 21 +----
+ zig/kernels/hip/mistral5/wave4_prefill.hip    | 20 +----
+ zig/kernels/hip/mistral5/wave5_prefill.hip    | 21 +----
+ zig/kernels/hip/mistral5/wave7_decode.hip     | 21 +----
+ zig/kernels/hip/mistral5/wave9_prefill.hip    | 25 +-----
+ 12 files changed, 117 insertions(+), 253 deletions(-)
+
+diff --git a/zig/kernels/hip/mistral5/common.hpp b/zig/kernels/hip/mistral5/common.hpp
+index 8dc2a450cd..9379761beb 100644
+--- a/zig/kernels/hip/mistral5/common.hpp
++++ b/zig/kernels/hip/mistral5/common.hpp
+@@ -53,6 +53,94 @@ __device__ __forceinline__ int wave_reduce_sum_i32(int v) {
+     return v;
+ }
+ 
++// Index-ordered top-k emission for the DSA indexer (256 threads, wave32, one row per block). key(p) is the sort key of position p,
++// cut the key of the k-th best. Every position above cut is kept; of those equal to cut, the first ones by index fill the rest.
++// Wave w owns a contiguous run of groups of 32 * W positions, a lane reads W neighbours with one load, and block prefix counts place
++// each position: the list and the winners of ties are the same on every run. (An atomic slot counter gave a list order, hence an
++// attention sum order, that changed from run to run. Same idea as TensorFold's CUDA fix, 07e6613024 + cfe9be9313.)
++// Fills the unused tail with -1.
++template <int W, typename LoadF, typename KeyF>
++__device__ __forceinline__ void ordered_topk_emit(int32_t* out_idx, int32_t topk, int32_t seq_len, uint32_t cut, LoadF&& load, KeyF&& key) {
++    constexpr int32_t G = 32 * W;
++    __shared__ uint32_t sh_g[8], sh_e[8];
++    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
++    const int32_t ng = (seq_len + G - 1) / G;
++    const int32_t t_lo = static_cast<int32_t>((static_cast<int64_t>(ng) * wid) >> 3), t_hi = static_cast<int32_t>((static_cast<int64_t>(ng) * (wid + 1)) >> 3);
++    // k[j] and v[j] (inside the row) of the lane's W positions; only the last group can be partial
++    auto read = [&](int32_t t, uint32_t (&k)[W], bool (&v)[W]) {
++        const int32_t p0 = t * G + lane * W;
++        if ((t + 1) * G <= seq_len) {
++            load(p0, k);
++#pragma unroll
++            for (int j = 0; j < W; ++j) v[j] = true;
++        } else {
++#pragma unroll
++            for (int j = 0; j < W; ++j) { v[j] = p0 + j < seq_len; k[j] = v[j] ? key(p0 + j) : 0u; }
++        }
++    };
++    uint32_t g = 0u, e = 0u;
++    for (int32_t t = t_lo; t < t_hi; ++t) {
++        uint32_t k[W]; bool v[W]; read(t, k, v);
++#pragma unroll
++        for (int j = 0; j < W; ++j) {
++            g += __popc(static_cast<uint32_t>(__ballot(v[j] && k[j] > cut)));
++            e += __popc(static_cast<uint32_t>(__ballot(v[j] && k[j] == cut)));
++        }
++    }
++    __syncthreads();
++    if (lane == 0) { sh_g[wid] = g; sh_e[wid] = e; }
++    __syncthreads();
++    uint32_t g_run = 0u, e_run = 0u, g_all = 0u, e_all = 0u;
++#pragma unroll
++    for (int w = 0; w < 8; ++w) {
++        if (w < wid) { g_run += sh_g[w]; e_run += sh_e[w]; }
++        g_all += sh_g[w]; e_all += sh_e[w];
++    }
++    const uint32_t uk = static_cast<uint32_t>(topk), need = (g_all < uk) ? uk - g_all : 0u, below = (1u << lane) - 1u;
++    for (int32_t t = t_lo; t < t_hi; ++t) {
++        uint32_t k[W]; bool v[W]; read(t, k, v);
++        uint32_t gi = g_run, ei = e_run;   // kept positions before this lane's first one
++#pragma unroll
++        for (int j = 0; j < W; ++j) {
++            const uint32_t mg = static_cast<uint32_t>(__ballot(v[j] && k[j] > cut)), me = static_cast<uint32_t>(__ballot(v[j] && k[j] == cut));
++            gi += __popc(mg & below); ei += __popc(me & below);
++            g_run += __popc(mg); e_run += __popc(me);
++        }
++#pragma unroll
++        for (int j = 0; j < W; ++j) {
++            const bool is_g = v[j] && k[j] > cut, is_e = v[j] && k[j] == cut;
++            const uint32_t pos = gi + min(ei, need);
++            if ((is_g || (is_e && ei < need)) && pos < uk) out_idx[pos] = t * G + lane * W + j;
++            gi += is_g ? 1u : 0u; ei += is_e ? 1u : 0u;
++        }
++    }
++    for (uint32_t i = min(uk, g_all + min(e_all, need)) + tid; i < uk; i += 256u) out_idx[i] = -1;
++}
++
++// Float scores: the key is the top 20 bits of the sortable float (the kernels' two histogram passes).
++template <typename ScoreP>
++__device__ __forceinline__ void ordered_topk_emit_f32(int32_t* out_idx, int32_t topk, int32_t seq_len, uint32_t cut20, ScoreP scores) {
++    auto k20 = [](float f) -> uint32_t { const uint32_t u = __float_as_uint(f); return ((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 12; };
++    const float* s = (const float*)scores;
++    const bool aligned = (reinterpret_cast<uintptr_t>(s) & 15u) == 0u;
++    ordered_topk_emit<4>(out_idx, topk, seq_len, cut20, [&](int32_t p, uint32_t (&k)[4]) {
++        if (!aligned) { for (int j = 0; j < 4; ++j) k[j] = k20(s[p + j]); return; }
++        const float4 v = *reinterpret_cast<const float4*>(s + p); k[0] = k20(v.x); k[1] = k20(v.y); k[2] = k20(v.z); k[3] = k20(v.w);
++    }, [&](int32_t p) -> uint32_t { return k20(s[p]); });
++}
++
++// BF16 scores: the key is the top 12 bits.
++__device__ __forceinline__ void ordered_topk_emit_bf16(int32_t* out_idx, int32_t topk, int32_t seq_len, uint32_t cut12, const uint16_t* row) {
++    auto k12 = [](uint32_t u) -> uint32_t { return ((u & 0x8000u) ? (~u & 0xffffu) : (u ^ 0x8000u)) >> 4; };
++    const bool aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
++    ordered_topk_emit<8>(out_idx, topk, seq_len, cut12, [&](int32_t p, uint32_t (&k)[8]) {
++        if (!aligned) { for (int j = 0; j < 8; ++j) k[j] = k12(row[p + j]); return; }
++        const uint4 v = *reinterpret_cast<const uint4*>(row + p); const uint32_t w[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++        for (int j = 0; j < 4; ++j) { k[2 * j] = k12(w[j] & 0xffffu); k[2 * j + 1] = k12(w[j] >> 16); }
++    }, [&](int32_t p) -> uint32_t { return k12(row[p]); });
++}
++
+ // OCP MXFP4 E2M1 nibble (4-bit signed magnitude) to FP32, branchless.
+ __device__ __forceinline__ float fp4_e2m1(uint32_t nib) {
+     const uint32_t s = (nib & 8u) << 28;
+diff --git a/zig/kernels/hip/mistral5/mqa.hip b/zig/kernels/hip/mistral5/mqa.hip
+index 3c8bd8a2f4..6fcb087aaa 100644
+--- a/zig/kernels/hip/mistral5/mqa.hip
++++ b/zig/kernels/hip/mistral5/mqa.hip
+@@ -172,7 +172,7 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk(
+     const float* wr = head_weights + static_cast<int64_t>(r) * idx_heads;
+     const float scale = rsqrtf(static_cast<float>(idx_dim)) / static_cast<float>(idx_heads);
+     __shared__ uint32_t hist[1024];
+-    __shared__ uint32_t s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t s_c1, s_gt1, s_cutoff20;
+     for (int32_t b = tid; b < 1024; b += blockDim.x) hist[b] = 0;
+     __syncthreads();
+     for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+@@ -226,26 +226,10 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk(
+             cum += hist[b];
+         }
+         s_cutoff20 = (c1 << 10) | c2;
+-        s_out_cnt = 0;
+     }
+     __syncthreads();
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        const uint32_t key = sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    __syncthreads();
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const uint32_t key = sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ __global__ void __launch_bounds__(256) tf_ml5_sparse_mqa_decode_fp8_indirect(
+diff --git a/zig/kernels/hip/mistral5/wave17_dsa_mqa.hip b/zig/kernels/hip/mistral5/wave17_dsa_mqa.hip
+index f35a55ecf7..f5d27e8817 100644
+--- a/zig/kernels/hip/mistral5/wave17_dsa_mqa.hip
++++ b/zig/kernels/hip/mistral5/wave17_dsa_mqa.hip
+@@ -352,7 +352,7 @@ __global__ void __launch_bounds__(256) tf_ml5_w17_dsa_indexer_topk_exact(
+     const float* wr = weights + static_cast<int64_t>(r) * n_heads;
+     const float scale = rsqrtf(static_cast<float>(idx_dim)) * __builtin_amdgcn_rcpf(static_cast<float>(n_heads));
+ 
+-    __shared__ uint32_t hist[1024], sh_wsum[8], s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t hist[1024], sh_wsum[8], s_c1, s_gt1, s_cutoff20;
+     for (int32_t b = tid; b < 1024; b += 256) hist[b] = 0;
+     w17m_lds_barrier();
+ 
+@@ -421,28 +421,11 @@ __global__ void __launch_bounds__(256) tf_ml5_w17_dsa_indexer_topk_exact(
+ 
+     uint32_t c2_tmp = 0u, dummy_gt = 0u;
+     w17m_find_hist_cutoff(hist, static_cast<uint32_t>(topk), s_gt1, tid, wid, lane, sh_wsum, c2_tmp, dummy_gt);
+-    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; s_out_cnt = 0; }
++    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; }
+     w17m_lds_barrier();
+ 
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += 256) {
+-        const uint32_t key = w17m_sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w17m_lds_barrier();
+-    for (int32_t p = tid; p < seq_len; p += 256) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const uint32_t key = w17m_sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w17m_lds_barrier();
+-    for (int32_t i = static_cast<int32_t>(s_out_cnt) + tid; i < topk; i += 256) out_idx[i] = -1;
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ // Wave 36B: Native-FP8 Sparse MQA (single-inst uint4 K+V b128, 0 sub16B_NT, 0 bperm, 0 ginv, 0 v_div).
+diff --git a/zig/kernels/hip/mistral5/wave19_batched_mqa.hip b/zig/kernels/hip/mistral5/wave19_batched_mqa.hip
+index e3ee55b3c1..e2d26bb865 100644
+--- a/zig/kernels/hip/mistral5/wave19_batched_mqa.hip
++++ b/zig/kernels/hip/mistral5/wave19_batched_mqa.hip
+@@ -316,7 +316,7 @@ __global__ void __launch_bounds__(256) tf_ml5_w19_dsa_indexer_topk_batch(
+     const float* wr = weights + static_cast<int64_t>(r) * n_heads;
+     const float scale = rsqrtf(static_cast<float>(idx_dim)) * __builtin_amdgcn_rcpf(static_cast<float>(n_heads));
+ 
+-    __shared__ uint32_t hist[1024], sh_wsum[8], s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t hist[1024], sh_wsum[8], s_c1, s_gt1, s_cutoff20;
+     for (int32_t b = tid; b < 1024; b += 256) hist[b] = 0;
+     w19m_lds_barrier();
+ 
+@@ -389,28 +389,11 @@ __global__ void __launch_bounds__(256) tf_ml5_w19_dsa_indexer_topk_batch(
+ 
+     uint32_t c2_tmp = 0u, dummy_gt = 0u;
+     w19m_find_hist_cutoff(hist, static_cast<uint32_t>(topk), s_gt1, tid, wid, lane, sh_wsum, c2_tmp, dummy_gt);
+-    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; s_out_cnt = 0; }
++    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; }
+     w19m_lds_barrier();
+ 
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += 256) {
+-        const uint32_t key = w19m_sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w19m_lds_barrier();
+-    for (int32_t p = tid; p < seq_len; p += 256) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const uint32_t key = w19m_sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w19m_lds_barrier();
+-    for (int32_t i = static_cast<int32_t>(s_out_cnt) + tid; i < topk; i += 256) out_idx[i] = -1;
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ // Wave 35C: 4-head/blk 16-lane/tok uint4 b128 batched Sparse MQA (+ fused i8_g32 wo quant, 0 sub16B_NT, 0 v_div).
+diff --git a/zig/kernels/hip/mistral5/wave19_splitkv_dsa_mqa.hip b/zig/kernels/hip/mistral5/wave19_splitkv_dsa_mqa.hip
+index 3c27682f9d..9a152014a7 100644
+--- a/zig/kernels/hip/mistral5/wave19_splitkv_dsa_mqa.hip
++++ b/zig/kernels/hip/mistral5/wave19_splitkv_dsa_mqa.hip
+@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(256) tf_ml5_w19_dsa_indexer_splitkv_topk(
+     const float* scores = scores_buf + static_cast<int64_t>(r) * stride;
+     int32_t* out_idx = topk_out + static_cast<int64_t>(r) * topk;
+ 
+-    __shared__ uint32_t hist[1024], sh_wsum[8], s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t hist[1024], sh_wsum[8], s_c1, s_gt1, s_cutoff20;
+     uint4 acc = make_uint4(0u, 0u, 0u, 0u);
+     const uint32_t* ph_row = part_hist + static_cast<int64_t>(r) * n_splits * 1024;
+     for (int32_t s = 0; s < n_splits; ++s) {
+@@ -232,50 +232,11 @@ __global__ void __launch_bounds__(256) tf_ml5_w19_dsa_indexer_splitkv_topk(
+ 
+     uint32_t c2_tmp = 0u, dummy_gt = 0u;
+     w19s_find_hist_cutoff(hist, static_cast<uint32_t>(topk), s_gt1, tid, wid, lane, sh_wsum, c2_tmp, dummy_gt);
+-    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; s_out_cnt = 0u; }
++    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; }
+     w19s_lds_barrier();
+ 
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t i = tid; i < vec_n; i += 256) {
+-        const float4 sv = s4[i];
+-        const float fv[4] = {sv.x, sv.y, sv.z, sv.w};
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            if ((w19s_sort_key(__float_as_uint(fv[j])) >> 12) > cutoff20) {
+-                const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-                if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = i * 4 + j;
+-            }
+-        }
+-    }
+-    for (int32_t p = (vec_n << 2) + tid; p < seq_len; p += 256) {
+-        if ((w19s_sort_key(__float_as_uint(scores[p])) >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w19s_lds_barrier();
+-
+-    for (int32_t i = tid; i < vec_n; i += 256) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const float4 sv = s4[i];
+-        const float fv[4] = {sv.x, sv.y, sv.z, sv.w};
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            if ((w19s_sort_key(__float_as_uint(fv[j])) >> 12) == cutoff20) {
+-                const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-                if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = i * 4 + j;
+-            }
+-        }
+-    }
+-    for (int32_t p = (vec_n << 2) + tid; p < seq_len; p += 256) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        if ((w19s_sort_key(__float_as_uint(scores[p])) >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w19s_lds_barrier();
+-    for (int32_t i = static_cast<int32_t>(s_out_cnt) + tid; i < topk; i += 256) out_idx[i] = -1;
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ // Wave 36B: Stage 1 FlashDecoding Split-KV Sparse MQA (single-inst uint4 K+V b128, 0 sub16B_NT, ds_store_b128).
+diff --git a/zig/kernels/hip/mistral5/wave3.hip b/zig/kernels/hip/mistral5/wave3.hip
+index 51bfebfd52..9d1a69443c 100644
+--- a/zig/kernels/hip/mistral5/wave3.hip
++++ b/zig/kernels/hip/mistral5/wave3.hip
+@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_rows_ind(
+     const float* wr = weights + static_cast<int64_t>(r) * n_heads;
+     const float scale = rsqrtf(static_cast<float>(idx_dim)) / static_cast<float>(n_heads);
+     __shared__ uint32_t hist[1024];
+-    __shared__ uint32_t s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t s_c1, s_gt1, s_cutoff20;
+     for (int32_t b = tid; b < 1024; b += blockDim.x) hist[b] = 0;
+     __syncthreads();
+     for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+@@ -344,26 +344,10 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_rows_ind(
+             cum += hist[b];
+         }
+         s_cutoff20 = (c1 << 10) | c2;
+-        s_out_cnt = 0;
+     }
+     __syncthreads();
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        const uint32_t key = sort_key_w3(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    __syncthreads();
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const uint32_t key = sort_key_w3(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ __global__ void __launch_bounds__(256) tf_ml5_sparse_mqa_prefill_fp8_rows_ind(
+diff --git a/zig/kernels/hip/mistral5/wave31_prefill_roof.hip b/zig/kernels/hip/mistral5/wave31_prefill_roof.hip
+index f4994b5c4b..2caa26a6a3 100644
+--- a/zig/kernels/hip/mistral5/wave31_prefill_roof.hip
++++ b/zig/kernels/hip/mistral5/wave31_prefill_roof.hip
+@@ -385,10 +385,9 @@ __global__ void __launch_bounds__(256) tf_ml5_w31_dsa_indexer_topk_bf16(
+     int32_t* out_idx = topk_out + static_cast<int64_t>(r) * topk;
+     if (seq_len <= topk) { for (int i = tid; i < topk; i += 256) out_idx[i] = (i < seq_len) ? i : -1; return; }
+     __shared__ __align__(16) uint32_t sh_hist[4096], sh_tsum[256], sh_wsum[8];
+-    __shared__ uint32_t s_c12, s_gt, s_out_cnt, s_eq_cnt;
++    __shared__ uint32_t s_c12, s_gt;
+     uint4* h4 = reinterpret_cast<uint4*>(sh_hist);
+     for (int i = tid; i < 1024; i += 256) h4[i] = make_uint4(0u, 0u, 0u, 0u);
+-    if (tid == 0) { s_out_cnt = 0u; s_eq_cnt = 0u; }
+     w31_lds_barrier();
+     const uint16_t* row = scores_bf16 + static_cast<int64_t>(r) * score_stride;
+     const bool aligned = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+@@ -426,45 +425,7 @@ __global__ void __launch_bounds__(256) tf_ml5_w31_dsa_indexer_topk_bf16(
+         }
+     } else if (tid == 0 && after + tsum < static_cast<uint32_t>(topk)) { s_c12 = 0u; s_gt = after + tsum; }
+     w31_lds_barrier();
+-    const uint32_t c12 = s_c12, gt = s_gt, need = static_cast<uint32_t>(topk) - gt;
+-    auto emit_wave = [&](bool valid, int32_t p, uint16_t sc) {
+-        const uint32_t b = valid ? key12(sc) : 0u;
+-        const bool is_gt = valid && (b > c12), is_eq = valid && (b == c12);
+-        const uint32_t m_gt = __ballot(is_gt);
+-        if (is_gt) {
+-            uint32_t base = 0u;
+-            if (lane == __ffs(m_gt) - 1) base = atomicAdd(&s_out_cnt, __popc(m_gt));
+-            base = __builtin_amdgcn_readfirstlane(base);
+-            const uint32_t oi = base + __popc(m_gt & ((1u << lane) - 1u));
+-            if (oi < gt) out_idx[oi] = p;
+-        }
+-        const uint32_t m_eq = __ballot(is_eq);
+-        if (is_eq) {
+-            uint32_t base = 0u;
+-            if (lane == __ffs(m_eq) - 1) base = atomicAdd(&s_eq_cnt, __popc(m_eq));
+-            base = __builtin_amdgcn_readfirstlane(base);
+-            const uint32_t ei = base + __popc(m_eq & ((1u << lane) - 1u));
+-            if (ei < need) out_idx[gt + ei] = p;
+-        }
+-    };
+-    if (aligned) {
+-        const int lim = (seq_len + 2047) & ~2047;
+-        for (int b0 = 0; b0 < lim; b0 += 2048) {
+-            const int base = b0 + tid * 8;
+-            uint32_t wv[4] = {0u, 0u, 0u, 0u};
+-            const bool full = (base + 7 < seq_len);
+-            if (full) { const uint4 v = *reinterpret_cast<const uint4*>(row + base); wv[0] = v.x; wv[1] = v.y; wv[2] = v.z; wv[3] = v.w; }
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const int p0 = base + 2 * j, p1 = p0 + 1;
+-                emit_wave(p0 < seq_len, p0, full ? static_cast<uint16_t>(wv[j] & 0xffffu) : (p0 < seq_len ? row[p0] : 0u));
+-                emit_wave(p1 < seq_len, p1, full ? static_cast<uint16_t>(wv[j] >> 16) : (p1 < seq_len ? row[p1] : 0u));
+-            }
+-        }
+-    } else {
+-        const int lim = (seq_len + 255) & ~255;
+-        for (int p0 = 0; p0 < lim; p0 += 256) { const int p = p0 + tid; emit_wave(p < seq_len, p, p < seq_len ? row[p] : 0u); }
+-    }
++    ordered_topk_emit_bf16(out_idx, topk, seq_len, s_c12, row);
+ }
+ 
+ // 6) 1-Wave32-per-row (8 rows/CTA) zero-LDS zero-barrier DPP/permlane router top-K (E<=512 in VGPRs, 0 global_inv).
+diff --git a/zig/kernels/hip/mistral5/wave35_mqa_splitkv_fused.hip b/zig/kernels/hip/mistral5/wave35_mqa_splitkv_fused.hip
+index 6524479ee3..16770b0b48 100644
+--- a/zig/kernels/hip/mistral5/wave35_mqa_splitkv_fused.hip
++++ b/zig/kernels/hip/mistral5/wave35_mqa_splitkv_fused.hip
+@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(256) tf_ml5_w35_dsa_indexer_splitkv_fused(
+     const float* wr = weights + static_cast<int64_t>(r) * n_heads;
+     const float scale = rsqrtf(static_cast<float>(idx_dim)) / static_cast<float>(n_heads);
+ 
+-    __shared__ uint32_t hist[1024], sh_wsum[8], s_prev, s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t hist[1024], sh_wsum[8], s_prev, s_c1, s_gt1, s_cutoff20;
+     reinterpret_cast<uint4*>(hist)[tid] = make_uint4(0u, 0u, 0u, 0u);
+     w35m_lds_barrier();
+ 
+@@ -268,26 +268,11 @@ __global__ void __launch_bounds__(256) tf_ml5_w35_dsa_indexer_splitkv_fused(
+     w35m_lds_barrier();
+     uint32_t c2_tmp = 0u, dummy_gt = 0u;
+     w35m_find_hist_cutoff(hist, static_cast<uint32_t>(topk), s_gt1, tid, wid, lane, sh_wsum, c2_tmp, dummy_gt);
+-    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; s_out_cnt = 0u; }
++    if (tid == 0) { s_cutoff20 = (c1 << 10) | c2_tmp; }
+     w35m_lds_barrier();
+ 
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += 256) {
+-        if ((w35m_sort_key(__float_as_uint(scores[p])) >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w35m_lds_barrier();
+-    for (int32_t p = tid; p < seq_len; p += 256) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        if ((w35m_sort_key(__float_as_uint(scores[p])) >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    w35m_lds_barrier();
+-    for (int32_t i = static_cast<int32_t>(s_out_cnt) + tid; i < topk; i += 256) out_idx[i] = -1;
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ // Kernel 7 (Wave 41C): Wave 36B uint4 K+V b128 Split-KV Sparse MQA + 0-fence last-CTA Reduce + i8_g32 Quant.
+diff --git a/zig/kernels/hip/mistral5/wave4_prefill.hip b/zig/kernels/hip/mistral5/wave4_prefill.hip
+index fdbd279b23..253e3ba711 100644
+--- a/zig/kernels/hip/mistral5/wave4_prefill.hip
++++ b/zig/kernels/hip/mistral5/wave4_prefill.hip
+@@ -363,7 +363,7 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_fast(
+     __shared__ uint32_t hist[1024];
+     __shared__ float s_q[2048];
+     __shared__ float s_w[8];
+-    __shared__ uint32_t s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t s_c1, s_gt1, s_cutoff20;
+     const int qn = n_heads * idx_dim;
+     const bool fast_q = (n_heads <= 8 && qn <= 2048 && (idx_dim & 15) == 0);
+     if (fast_q) {
+@@ -450,26 +450,10 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_fast(
+             cum += hist[b];
+         }
+         s_cutoff20 = (c1 << 10) | c2;
+-        s_out_cnt = 0;
+     }
+     __syncthreads();
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        const uint32_t key = sort_key_w4(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    __syncthreads();
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const uint32_t key = sort_key_w4(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ __global__ void __launch_bounds__(256) tf_ml5_bf16_gemm_wmma(
+diff --git a/zig/kernels/hip/mistral5/wave5_prefill.hip b/zig/kernels/hip/mistral5/wave5_prefill.hip
+index f683e71270..39cb3ca64e 100644
+--- a/zig/kernels/hip/mistral5/wave5_prefill.hip
++++ b/zig/kernels/hip/mistral5/wave5_prefill.hip
+@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_from_scores(
+     const int64_t stride = (score_stride > 0) ? (int64_t)score_stride : (int64_t)seq_len;
+     const float* scores = scores_buf + (int64_t)r * stride;
+     __shared__ uint32_t hist[1024];
+-    __shared__ uint32_t s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t s_c1, s_gt1, s_cutoff20;
+     for (int32_t b = tid; b < 1024; b += blockDim.x) hist[b] = 0;
+     __syncthreads();
+     for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+@@ -125,26 +125,11 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_from_scores(
+             if (cum + hist[b] >= (uint32_t)topk) { c2 = (uint32_t)b; break; }
+             cum += hist[b];
+         }
+-        s_cutoff20 = (c1 << 10) | c2; s_out_cnt = 0;
++        s_cutoff20 = (c1 << 10) | c2;
+     }
+     __syncthreads();
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        const uint32_t key = sort_key_w5(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < (uint32_t)topk) out_idx[idx] = p;
+-        }
+-    }
+-    __syncthreads();
+-    for (int32_t p = tid; p < seq_len; p += blockDim.x) {
+-        if (s_out_cnt >= (uint32_t)topk) break;
+-        const uint32_t key = sort_key_w5(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < (uint32_t)topk) out_idx[idx] = p;
+-        }
+-    }
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ __global__ void __launch_bounds__(128) tf_ml5_gdp_prefill_wy_wmma(
+     float* __restrict__ s_mat, const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+diff --git a/zig/kernels/hip/mistral5/wave7_decode.hip b/zig/kernels/hip/mistral5/wave7_decode.hip
+index 835e81fd58..6ffd22f728 100644
+--- a/zig/kernels/hip/mistral5/wave7_decode.hip
++++ b/zig/kernels/hip/mistral5/wave7_decode.hip
+@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_batch_ind(
+     __shared__ uint32_t hist[1024];
+     __shared__ float s_q[2048];
+     __shared__ float s_w[8];
+-    __shared__ uint32_t s_c1, s_gt1, s_cutoff20, s_out_cnt;
++    __shared__ uint32_t s_c1, s_gt1, s_cutoff20;
+     const int qn = n_heads * idx_dim;
+     const bool fast_q = (n_heads <= 8 && qn <= 2048 && (idx_dim & 15) == 0);
+     if (fast_q) {
+@@ -422,26 +422,11 @@ __global__ void __launch_bounds__(256) tf_ml5_dsa_indexer_topk_batch_ind(
+             if (cum + hist[b] >= static_cast<uint32_t>(topk)) { c2 = static_cast<uint32_t>(b); break; }
+             cum += hist[b];
+         }
+-        s_cutoff20 = (c1 << 10) | c2; s_out_cnt = 0;
++        s_cutoff20 = (c1 << 10) | c2;
+     }
+     __syncthreads();
+     const uint32_t cutoff20 = s_cutoff20;
+-    for (int p = tid; p < seq_len; p += 256) {
+-        const uint32_t key = w7_sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) > cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
+-    __syncthreads();
+-    for (int p = tid; p < seq_len; p += 256) {
+-        if (s_out_cnt >= static_cast<uint32_t>(topk)) break;
+-        const uint32_t key = w7_sort_key(__float_as_uint(scores[p]));
+-        if ((key >> 12) == cutoff20) {
+-            const uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+-            if (idx < static_cast<uint32_t>(topk)) out_idx[idx] = p;
+-        }
+-    }
++    ordered_topk_emit_f32(out_idx, topk, seq_len, cutoff20, scores);
+ }
+ 
+ }  // extern "C"
+diff --git a/zig/kernels/hip/mistral5/wave9_prefill.hip b/zig/kernels/hip/mistral5/wave9_prefill.hip
+index e1aad61e15..015fc7763e 100644
+--- a/zig/kernels/hip/mistral5/wave9_prefill.hip
++++ b/zig/kernels/hip/mistral5/wave9_prefill.hip
+@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(256) tf_ml5_w9_dsa_indexer_topk_bf16(
+     int32_t* out_idx = topk_out + (int64_t)r * topk;
+     if (seq_len <= topk) { for (int i = tid; i < topk; i += 256) out_idx[i] = (i < seq_len) ? i : -1; return; }
+     __shared__ __align__(16) union { uint32_t hist[4096]; int32_t eq[2048]; } sh;
+-    __shared__ uint32_t s_c12, s_gt, s_out_cnt, s_eq_cnt;
++    __shared__ uint32_t s_c12, s_gt;
+     for (int i = tid; i < 4096; i += 256) sh.hist[i] = 0u;
+     __syncthreads();
+     const uint16_t* row = scores_bf16 + (int64_t)r * score_stride;
+@@ -126,29 +126,10 @@ __global__ void __launch_bounds__(256) tf_ml5_w9_dsa_indexer_topk_bf16(
+             if (cum + h >= (uint32_t)topk) { c12 = (uint32_t)b; gt = cum; break; }
+             cum += h;
+         }
+-        s_c12 = c12; s_gt = gt; s_out_cnt = 0u; s_eq_cnt = 0u;
++        s_c12 = c12; s_gt = gt;
+     }
+     __syncthreads();
+-    const uint32_t c12 = s_c12;
+-    auto emit = [&](int32_t p, uint16_t sc) {
+-        const uint32_t b = key16(sc) >> 4;
+-        if (b > c12) { const uint32_t oi = atomicAdd(&s_out_cnt, 1u); if (oi < (uint32_t)topk) out_idx[oi] = p; }
+-        else if (b == c12) { const uint32_t ei = atomicAdd(&s_eq_cnt, 1u); if (ei < 2048u && ei < (uint32_t)topk) sh.eq[ei] = p; }
+-    };
+-    if (aligned) {
+-        for (int base = tid * 8; base < seq_len; base += 2048) {
+-            if (base + 7 < seq_len) {
+-                const uint4 v = *reinterpret_cast<const uint4*>(row + base); const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j) {
+-                    emit(base + 2 * j, (uint16_t)(wv[j] & 0xffffu)); emit(base + 2 * j + 1, (uint16_t)(wv[j] >> 16));
+-                }
+-            } else for (int p = base; p < seq_len; ++p) emit(p, row[p]);
+-        }
+-    } else for (int p = tid; p < seq_len; p += 256) emit(p, row[p]);
+-    __syncthreads();
+-    const int gt = (int)s_gt, need = topk - gt;
+-    for (int i = tid; i < need; i += 256) out_idx[gt + i] = sh.eq[i];
++    ordered_topk_emit_bf16(out_idx, topk, seq_len, s_c12, row);
+ }
+ __global__ void __launch_bounds__(128, 2) tf_ml5_w9_sparse_mqa_prefill_fp8_wmma_8h(
+     const uint16_t* __restrict__ q, const uint8_t* __restrict__ k_cache, const float* __restrict__ k_scale,
+-- 
+2.53.0
+

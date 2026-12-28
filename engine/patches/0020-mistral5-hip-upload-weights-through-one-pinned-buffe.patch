@@ -1,0 +1,167 @@
+From c28aa1c7b8a77d4b9fad58399f6d99995814e068 Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:41:42 +0200
+Subject: [PATCH] mistral5(hip): upload weights through one pinned buffer
+
+hipMemcpyHtoD on ordinary memory above 64 KiB registers the source pages
+with the GPU, and part of them stay registered after the load. When the
+kernel later moves such a page, it stops every queue of the process.
+Larger sources now go through one pinned 16 MiB buffer. It is freed once
+the weights are loaded; if it cannot be allocated, the old path is taken
+and the allocation is not tried again.
+
+Weights loaded on one R9700, ranges still registered before -> after:
+156 (2.84 GB) -> 4 (0.14 GB). Queue stops up to the first answer: 12 -> 0.
+---
+ zig/src/families/mistral5/hip_api.zig    | 99 ++++++++++++++++++++++++
+ zig/src/families/mistral5/hip_engine.zig |  1 +
+ 2 files changed, 100 insertions(+)
+
+diff --git a/zig/src/families/mistral5/hip_api.zig b/zig/src/families/mistral5/hip_api.zig
+index b087670bb9..5fc6ef4f95 100644
+--- a/zig/src/families/mistral5/hip_api.zig
++++ b/zig/src/families/mistral5/hip_api.zig
+@@ -32,6 +32,12 @@ pub const rccl_dtype_bf16: c_int = 9;
+ pub const rccl_dtype_f32: c_int = 7;
+ pub const rccl_sum: c_int = 0;
+ 
++const upload_direct_max: usize = 64 * 1024;
++const upload_stage_bytes: usize = 16 * 1024 * 1024;
++var upload_stage: []u8 = &.{};
++var upload_failed = false;
++var upload_busy = std.atomic.Value(bool).init(false);
++
+ pub const Hip = struct {
+     lib: std.DynLib,
+     hipInit: *const fn (c_uint) callconv(.c) HipResult,
+@@ -154,6 +160,8 @@ pub const Hip = struct {
+     }
+ 
+     pub fn deinit(self: *Hip) void {
++        self.releaseUploadStage();
++        upload_failed = false;
+         self.lib.close();
+         self.* = undefined;
+     }
+@@ -229,11 +237,42 @@ pub const Hip = struct {
+         try check(self.hipMemsetAsync(u64ToPtr(addr), 0, bytes, s));
+     }
+ 
++    /// Blocking upload from ordinary memory. Above 64 KiB the runtime registers the source pages with the GPU and leaves some of
++    /// them registered; when the kernel later moves such a page it stops every queue of the process. So larger sources go through
++    /// one pinned buffer of ours. Without that buffer the runtime copies as before; a failed allocation is not tried again.
+     pub fn htod(self: *const Hip, dst: u64, src: []const u8) !void {
+         if (src.len == 0) return;
++        if (src.len > upload_direct_max) {
++            while (upload_busy.swap(true, .acquire)) std.atomic.spinLoopHint();
++            defer upload_busy.store(false, .release);
++            if (upload_stage.len == 0 and !upload_failed) {
++                upload_stage = self.hostAlloc(upload_stage_bytes) catch blk: {
++                    upload_failed = true;
++                    break :blk &.{};
++                };
++            }
++            if (upload_stage.len > 0) {
++                var off: usize = 0;
++                while (off < src.len) {
++                    const n = @min(src.len - off, upload_stage.len);
++                    @memcpy(upload_stage[0..n], src[off..][0..n]);
++                    try check(self.hipMemcpyHtoD(u64ToPtr(dst + off), upload_stage.ptr, n));
++                    off += n;
++                }
++                return;
++            }
++        }
+         try check(self.hipMemcpyHtoD(u64ToPtr(dst), src.ptr, src.len));
+     }
+ 
++    /// Frees the buffer of htod: once the weights are loaded, and before the library closes. A later large upload makes it again.
++    pub fn releaseUploadStage(self: *const Hip) void {
++        while (upload_busy.swap(true, .acquire)) std.atomic.spinLoopHint();
++        defer upload_busy.store(false, .release);
++        self.hostFree(upload_stage);
++        upload_stage = &.{};
++    }
++
+     pub fn dtoh(self: *const Hip, dst: []u8, src: u64) !void {
+         if (dst.len == 0) return;
+         try check(self.hipMemcpyDtoH(dst.ptr, u64ToPtr(src), dst.len));
+@@ -449,3 +488,63 @@ test "hip_api: device pointer integer conversions round-trip cleanly" {
+     const sample: u64 = 0x7f00_1234_0000;
+     try std.testing.expectEqual(sample, ptrToU64(u64ToPtr(sample)));
+ }
++
++test "hip_api: large uploads share one pinned buffer; it is freed, made again, and a failure is remembered" {
++    const Fake = struct {
++        var buf: [upload_stage_bytes]u8 = undefined;
++        var allocs: usize = 0;
++        var frees: usize = 0;
++        var copies: usize = 0;
++        var from_stage: usize = 0;
++        var fail = false;
++        fn malloc(p: *HipDevicePtr, _: usize, _: c_uint) callconv(.c) HipResult {
++            allocs += 1;
++            if (fail) return 2;
++            p.* = @ptrCast(&buf);
++            return 0;
++        }
++        fn free(_: HipDevicePtr) callconv(.c) HipResult {
++            frees += 1;
++            return 0;
++        }
++        fn copy(dst: HipDevicePtr, src: *const anyopaque, n: usize) callconv(.c) HipResult {
++            copies += 1;
++            if (@intFromPtr(src) == @intFromPtr(&buf)) from_stage += 1;
++            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrCast(src))[0..n]);
++            return 0;
++        }
++    };
++    const a = std.testing.allocator;
++    const src = try a.alloc(u8, upload_stage_bytes + 5);
++    defer a.free(src);
++    const dst = try a.alloc(u8, src.len);
++    defer a.free(dst);
++    for (src, 0..) |*b, i| b.* = @truncate(i *% 31);
++    var h: Hip = undefined;
++    h.lib = try std.DynLib.open("libc.so.6");
++    h.hipHostMalloc = @ptrCast(&Fake.malloc);
++    h.hipHostFree = @ptrCast(&Fake.free);
++    h.hipMemcpyHtoD = @ptrCast(&Fake.copy);
++
++    try h.htod(@intFromPtr(dst.ptr), src[0..upload_direct_max]); // (small: straight from the source)
++    try std.testing.expectEqual([4]usize{ 0, 0, 1, 0 }, [4]usize{ Fake.allocs, Fake.frees, Fake.copies, Fake.from_stage });
++    try h.htod(@intFromPtr(dst.ptr), src);
++    try std.testing.expectEqualSlices(u8, src, dst);
++    try h.htod(@intFromPtr(dst.ptr), src);
++    try std.testing.expectEqual([4]usize{ 1, 0, 5, 4 }, [4]usize{ Fake.allocs, Fake.frees, Fake.copies, Fake.from_stage });
++    h.releaseUploadStage();
++    h.releaseUploadStage();
++    try std.testing.expectEqual(@as(usize, 1), Fake.frees);
++    try h.htod(@intFromPtr(dst.ptr), src); // (after the release: made again)
++    try std.testing.expectEqual(@as(usize, 2), Fake.allocs);
++    h.releaseUploadStage();
++
++    Fake.fail = true;
++    @memset(dst, 0);
++    try h.htod(@intFromPtr(dst.ptr), src);
++    try h.htod(@intFromPtr(dst.ptr), src);
++    try std.testing.expectEqualSlices(u8, src, dst);
++    try std.testing.expectEqual([4]usize{ 3, 2, 9, 6 }, [4]usize{ Fake.allocs, Fake.frees, Fake.copies, Fake.from_stage });
++    h.deinit();
++    try std.testing.expect(!upload_failed and upload_stage.len == 0);
++}
+diff --git a/zig/src/families/mistral5/hip_engine.zig b/zig/src/families/mistral5/hip_engine.zig
+index b0eb365476..0857e1d87f 100644
+--- a/zig/src/families/mistral5/hip_engine.zig
++++ b/zig/src/families/mistral5/hip_engine.zig
+@@ -387,6 +387,7 @@ pub const HipEngine = struct {
+         try hip_dag.allocRankDagBufs(&self);
+         try comm_p2p.initP2pArBufs(&self, self.prefill_chunk_cap);
+         try self.resetState();
++        self.hip.releaseUploadStage();
+         const comm_name: []const u8 = if (self.world == 2 and self.p2p_enabled and self.policy.shm_ar and self.ranks[0].p2p_in_buf != 0)
+             "P2P-VRAM"
+         else if (self.policy.shm_ar and self.shm_data.host.len > 0)
+-- 
+2.53.0
+

@@ -1,0 +1,33 @@
+From 5e91391894fe87a1829dcecb378014722953a329 Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:45:11 +0200
+Subject: [PATCH] mistral5(hip): sparse MQA prefill: do not clear q scales
+ other waves already stored
+
+Wave 0 set sh_qsc to zero while every wave stores its own heads' scales,
+with no barrier between the two. A late wave 0 wiped a stored scale, all
+scores of that head became zero and it averaged its values evenly.
+
+Random data, 3 x 2000 launches of 4096 rows, launches with a wrong head
+before -> after: 17 -> 0. All 32 wrong heads equal the plain mean.
+---
+ zig/kernels/hip/mistral5/wave15_exl3_prefill.hip | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/hip/mistral5/wave15_exl3_prefill.hip b/zig/kernels/hip/mistral5/wave15_exl3_prefill.hip
+index a4afa55342..09bfda755c 100644
+--- a/zig/kernels/hip/mistral5/wave15_exl3_prefill.hip
++++ b/zig/kernels/hip/mistral5/wave15_exl3_prefill.hip
+@@ -325,7 +325,8 @@ __global__ void __launch_bounds__(256, 2) tf_ml5_w15_sparse_mqa_prefill_fp8_wmma
+     __shared__ __align__(16) float sh_red[2][16 * 64];
+     __shared__ int32_t sh_kp[2][64];
+     __shared__ float sh_ks[2][64], sh_vs[2][64], sh_qsc[16], sh_psc[16], sh_m[16], sh_l[16], sh_alpha[16];
+-    if (tid < 16) { sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; sh_alpha[tid] = 1.0f; sh_qsc[tid] = 0.0f; sh_psc[tid] = 0.0f; }
++    // Not sh_qsc: every wave stores its own heads' q scales below, before the first barrier, and a late wave 0 would clear them.
++    if (tid < 16) { sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; sh_alpha[tid] = 1.0f; sh_psc[tid] = 0.0f; }
+     const int32_t seq_len = start_pos + r + 1;
+     const int32_t* tk_row = topk_indices ? (topk_indices + static_cast<int64_t>(r) * topk) : nullptr;
+     const bool use_tk = (seq_len > topk && tk_row != nullptr);
+-- 
+2.53.0
+

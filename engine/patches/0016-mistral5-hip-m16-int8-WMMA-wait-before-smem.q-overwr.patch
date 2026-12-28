@@ -1,0 +1,65 @@
+From b64dd5621d39801d313ebf19861b716ba7da5871 Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:42:42 +0200
+Subject: [PATCH] mistral5(hip): m16 int8 WMMA: wait before smem.q overwrites
+ smem.part
+
+The rows 9..16 kernels add their two K halves through smem.part and then
+write the result to smem.q. Both are members of one LDS union, and the
+barrier between them was compiled out for m16, so a fast wave overwrote
+partial sums another wave had not read yet.
+
+20000 launches, 12 rows, launches with wrong values before -> after:
+multi4 45 -> 0, gemm 11 -> 0, lm_head 239 -> 0.
+---
+ zig/kernels/hip/mistral5/wave24_i8_m32.hip        | 4 ++--
+ zig/kernels/hip/mistral5/wave47_i8_reg_scales.hpp | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/hip/mistral5/wave24_i8_m32.hip b/zig/kernels/hip/mistral5/wave24_i8_m32.hip
+index df9949e15c..eb036128c5 100644
+--- a/zig/kernels/hip/mistral5/wave24_i8_m32.hip
++++ b/zig/kernels/hip/mistral5/wave24_i8_m32.hip
+@@ -330,7 +330,7 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+     if constexpr (FUSE_RELU2_Q8) {
+         const float cs = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(clamp_scale)));
+         const float ics = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(inv_clamp_scale)));
+-        if constexpr (!IS_M16) w24_lds_barrier();
++        w24_lds_barrier();  // M16 too: smem.q shares its bytes with smem.part, which other waves may still be reading
+         if (is_writer) {
+             const int c = wn * 16 + mr;
+             const bool c_ok = (n0 + c < N);
+@@ -353,7 +353,7 @@ __device__ __forceinline__ void w28_i8_wmma_body(
+         }
+     } else {
+         // Vectorized 128B-coalesced b128 epilogue via smem.q for BF16/FP32 overwrite; scalar fallback for add_dst/tail.
+-        if constexpr (!IS_M16) w24_lds_barrier();
++        w24_lds_barrier();  // M16 too: smem.q shares its bytes with smem.part, which other waves may still be reading
+         if (is_writer) {
+             const int c = wn * 16 + mr;
+ #pragma unroll
+diff --git a/zig/kernels/hip/mistral5/wave47_i8_reg_scales.hpp b/zig/kernels/hip/mistral5/wave47_i8_reg_scales.hpp
+index fefb65507c..1245098592 100644
+--- a/zig/kernels/hip/mistral5/wave47_i8_reg_scales.hpp
++++ b/zig/kernels/hip/mistral5/wave47_i8_reg_scales.hpp
+@@ -340,7 +340,7 @@ __device__ __forceinline__ void w47_i8_wmma_body(
+     if constexpr (FUSE_RELU2_Q8) {
+         const float cs = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(clamp_scale)));
+         const float ics = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(inv_clamp_scale)));
+-        if constexpr (!IS_M16) w47_lds_barrier();
++        w47_lds_barrier();  // M16 too: smem.q shares its bytes with smem.part, which other waves may still be reading
+         if (is_writer) {
+             const int c = wn * 16 + mr;
+             const bool c_ok = (n0 + c < N);
+@@ -363,7 +363,7 @@ __device__ __forceinline__ void w47_i8_wmma_body(
+         }
+     } else {
+         // Vectorized 128B-coalesced b128 epilogue via smem.q for BF16/FP32 overwrite; scalar fallback for add_dst/tail.
+-        if constexpr (!IS_M16) w47_lds_barrier();
++        w47_lds_barrier();  // M16 too: smem.q shares its bytes with smem.part, which other waves may still be reading
+         if (is_writer) {
+             const int c = wn * 16 + mr;
+ #pragma unroll
+-- 
+2.53.0
+
