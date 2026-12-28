@@ -16,7 +16,7 @@ from tensorfold_testkit.gates import hashes
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KIT_REV = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
 ENGINE_REV = "afc940ec789cfa6236a10f82cd3294696c1c44dd"
-ENGINE_TREE = "e50119e91fde0c26051271d5666322a5b0390af6"
+ENGINE_TREE = "b9625a59d0823e405cb212159d323f4b146ea706"
 WEIGHTS_REV = "791d8242d4a87ee782be21033d3b712e08f8886c"
 EXPECTED_POLICY = "kv=nvme,placement=vram,mtp_batch_depth=2,dag_overlap=on,auto_continue=on"
 
